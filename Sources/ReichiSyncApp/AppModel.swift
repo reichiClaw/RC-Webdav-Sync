@@ -721,12 +721,15 @@ final class AppModel: ObservableObject {
         panel.prompt = prompt
         panel.message = "Wähle den Ordner, der mit dem Server abgeglichen werden soll."
         NSApp.activate(ignoringOtherApps: true)
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        SyncLogger.shared.info("app", "Ordnerauswahl wird geöffnet (\(window == nil ? "eigenes Fenster" : "am Fenster"))")
         let response: NSApplication.ModalResponse
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+        if let window {
             response = await panel.beginSheetModal(for: window)
         } else {
             response = await panel.begin()
         }
+        SyncLogger.shared.info("app", "Ordnerauswahl beendet (\(response == .OK ? "Ordner gewählt" : "abgebrochen"))")
         return response == .OK ? panel.url : nil
     }
 

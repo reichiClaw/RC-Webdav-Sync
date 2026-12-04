@@ -195,10 +195,17 @@ struct BrandWordmark: View {
 }
 
 /// Symbol für die Menüleiste: die Bildmarke als Schablone, bei Bedarf mit Zustandszeichen.
+///
+/// Die Bilder werden einmal erzeugt und wiederverwendet. Ein bei jeder Aktualisierung neu
+/// erzeugtes Bild sähe für SwiftUI jedes Mal wie eine Änderung aus und hielte die
+/// Menüleiste ständig in Bewegung.
+@MainActor
 enum MenuBarIcon {
-    private enum Badge {
+    private enum Badge: Hashable {
         case none, syncing, paused, attention, offline
     }
+
+    private static var cache: [Badge: NSImage] = [:]
 
     static func image(for health: SyncHealth) -> NSImage {
         let badge: Badge
@@ -209,16 +216,18 @@ enum MenuBarIcon {
         case .conflicts, .attention: badge = .attention
         case .offline: badge = .offline
         }
+        if let cached = cache[badge] { return cached }
         let image = NSImage(size: NSSize(width: 21, height: 18), flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             draw(badge: badge, in: context)
             return true
         }
         image.isTemplate = true
+        cache[badge] = image
         return image
     }
 
-    private static func draw(badge: Badge, in context: CGContext) {
+    private nonisolated static func draw(badge: Badge, in context: CGContext) {
         let markSize: CGFloat = 17
         context.saveGState()
         context.translateBy(x: 0.5, y: 0.5)
