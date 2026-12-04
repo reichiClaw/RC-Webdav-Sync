@@ -12,6 +12,8 @@ Zuständen, Datenmodell und Sicherheitsmaßnahmen.
 | `SyncStore` | `actor` über `SQLiteDatabase` | serialisiert alle DB-Zugriffe; WAL-Modus |
 | `WebDAVClient` | `final class, Sendable` | zustandslos bis auf URLSession; alle Aufrufe `async` |
 | `CloudreveAPIClient` | `final class, @unchecked Sendable` | hält Token-Paar hinter `NSLock`; genau ein Refresh zur Zeit; 401 → einmaliger Refresh + Wiederholung |
+| `CloudreveRemoteClient` | `final class` (`WebDAVClientProtocol`) | bildet Listing, Abfrage, Download, Ordner, Löschen (Papierkorb) und Verschieben auf die Cloudreve-REST-API ab; meldet `allowsVerifiedMutations` |
+| `CloudreveEventStream` | `final class, @unchecked Sendable` | Dauerverbindung zum Änderungsstrom (SSE) mit Wiederaufbau; meldet nur „es hat sich etwas geändert“ |
 | `CloudreveUploadTransport` | `final class` (`ResumableUploadTransport`) | wird von der Engine für Uploads ≥ Schwelle aufgerufen; persistiert den Chunk-Fortschritt im `SyncStore` |
 | `LocalScanner`, `SyncPlanner` | `struct`, reine Funktionen | laufen in `Task.detached` bzw. im Engine-Actor |
 | `FolderWatcher`, `ConnectivityMonitor` | Klassen mit eigener Dispatch-Queue | melden nur „es gibt Änderungen“ an die Engine |
@@ -205,9 +207,11 @@ nicht ausführbare Freigabe keine späteren Löschungen verdeckt.
 - Cookies/Cache deaktiviert; ephemerale `URLSession`.
 - Cloudreve: Das Konto-Passwort wird nach der Anmeldung verworfen. Im
   Schlüsselbund liegen nur die JWT-Tokens (Eintrag `<account>.cloudreve`,
-  JSON) und das Passwort des von der App angelegten WebDAV-Kontos. Tokens
+  JSON); ein WebDAV-Konto wird nicht mehr angelegt. Tokens
   werden im `SyncLogger` als Secrets registriert. API-Aufrufe gehen nur an
-  den konfigurierten Site-Host; Umleitungen werden abgelehnt.
+  den konfigurierten Site-Host; Umleitungen werden abgelehnt. Downloads
+  nutzen kurzlebige signierte Adressen ohne Zugangsdaten (fremde
+  Speicheranbieter nur über HTTPS).
 - Chunk-Upload: Vor jedem Chunk wird geprüft, dass die lokale Datei
   (Größe/mtime) unverändert ist; sonst wird die Sitzung serverseitig
   gelöscht. Server-URIs werden aus validierten relativen Pfaden erzeugt

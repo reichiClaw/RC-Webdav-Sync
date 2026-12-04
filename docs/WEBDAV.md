@@ -81,39 +81,55 @@
 
 ## Cloudreve (Standardserver reichi.cloud)
 
-reichi Sync behandelt Cloudreve als WebDAV-Server mit Zusatzfunktionen. Die
-Implementierung folgt dem Quellcode von Cloudreve v4 (`pkg/webdav`,
-`service/explorer`, `pkg/serializer/error.go`) und der API-Dokumentation
-(`docs.cloudreve.org`), da zum Zeitpunkt der Entwicklung keine Instanz zum
-Testen verfügbar war. Alle Punkte mit **Annahme** sollten beim ersten Lauf
-gegen `https://reichi.cloud` bestätigt werden.
+reichi Sync spricht Cloudreve ausschließlich über die REST-API (`/api/v4`) an;
+WebDAV wird für Cloudreve nicht mehr verwendet. Die Implementierung folgt dem
+Quellcode von Cloudreve v4 (`routers/router.go`, `service/explorer`,
+`inventory/types`, `pkg/serializer/error.go`). Alle Punkte mit **Annahme**
+sollten beim ersten Lauf gegen `https://reichi.cloud` bestätigt werden.
 
-### Was läuft über WebDAV, was über die REST-API
+### Welche Aufgabe über welchen Endpunkt läuft
 
 | Aufgabe | Weg |
 |---|---|
-| Listing (PROPFIND), Download (GET), MKCOL | WebDAV `https://<site>/dav/…` mit dem von reichi Sync angelegten WebDAV-Konto (Benutzername = E-Mail, generiertes Passwort) |
 | Anmeldung, Token-Erneuerung | `POST /api/v4/session/token`, `…/2fa`, `…/refresh` (JWT-Paar, Access ≈ 1 h, Refresh ≈ 180 d) |
-| WebDAV-Konten lesen/anlegen, Server-Ordner anlegen | `GET/PUT /api/v4/devices/dav`, `POST /api/v4/file/create` |
-| Neue und geänderte Uploads | `PUT /api/v4/file/upload` (Sitzung mit Existenz-/`previous`-Schutz) + `POST /api/v4/file/upload/{session}/{index}`; oberhalb der Schwelle fortsetzbar |
-| Löschen und Verschieben | Bleiben ausstehend, solange Cloudreve keine gleichwertige atomare Versionsvorbedingung bereitstellt |
+| Listing | `GET /api/v4/file?uri=…` (Cursor- oder Seiten-Paginierung; eine unlesbare Seite verwirft das ganze Listing) |
+| Einzelabfrage | `GET /api/v4/file/info?uri=…` |
+| Download | `POST /api/v4/file/url` → kurzlebige signierte Adresse, dann `GET` ohne Zugangsdaten |
+| Ordner anlegen | `POST /api/v4/file/create` |
+| Löschen | `DELETE /api/v4/file` – landet im Cloudreve-Papierkorb |
+| Umbenennen, Verschieben | `POST /api/v4/file/rename`, `POST /api/v4/file/move` – Datei-ID und Versionen bleiben erhalten |
+| Uploads | `PUT /api/v4/file/upload` (Sitzung mit Existenz-/`previous`-Schutz) + `POST /api/v4/file/upload/{session}/{index}`; fortsetzbar |
+| Änderungen vom Server | `GET /api/v4/file/events?uri=…` (Server-Sent Events, Kopfzeile `X-Cr-Client-Id`) |
 | Freigaben | `PUT/GET /api/v4/share`, `DELETE /api/v4/share/{id}` |
 
-### Erkennung
+### Validator
 
-`GET <site>/api/v4/site/ping` antwortet mit `{"code":0,"data":"<version>"}`.
-Dann gilt `serverKind = .cloudreve` und `honorsIfMatch = false`.
+Jede Datei trägt `primary_entity`, die ID ihrer aktuellen Inhaltsversion. Sie
+ändert sich mit jedem Upload und entspricht dem WebDAV-ETag von Cloudreve ohne
+Anführungszeichen. Der Abgleich verwendet sie als starken Validator; ältere,
+über WebDAV entstandene Abgleichsstände bleiben dadurch gültig.
 
-### `If-Match` wird ignoriert
+### Löschen und Verschieben ohne atomare Vorbedingung
 
-Cloudreve wertet `If-Match`/`If-None-Match` bei `PUT`, `DELETE` und `MOVE`
-nicht atomar aus. Eine getrennte `PROPFIND`-Prüfung würde ein Race-Fenster
-lassen und gilt daher ausdrücklich nicht als Schreibschutz. Die Engine
-verwendet für Uploads die REST-Sitzung: `previous` (Entity-ID des bekannten
-ETags) schützt Ersetzungen, der Existenzmodus schützt Neuanlagen. Stimmt die
-Version nicht, wird Code `40076 Stale version` wie HTTP 412 neu geplant.
-DAV-DELETE und MOVE werden blockiert, bis eine serverseitig atomare
-Alternative existiert.
+Cloudreve bietet für Löschen und Verschieben keine Vorbedingung wie
+`If-Match`. Die Engine prüft deshalb unmittelbar vorher die Serverversion
+(`file/info`) und führt die Aktion nur aus, wenn sie dem bekannten Stand
+entspricht. Das verbleibende Zeitfenster ist vertretbar, weil Gelöschtes im
+Papierkorb landet und Verschieben keine Inhalte verändert. Ordner werden nur
+gelöscht, wenn sie auf dem Server keine unbekannten Einträge enthalten. Für
+Uploads gilt weiter: `previous` schützt Ersetzungen atomar, der Existenzmodus
+Neuanlagen; Code `40076 Stale version` wird wie HTTP 412 neu geplant.
+
+### Änderungsstrom
+
+Der Server meldet Änderungen im beobachteten Ordner (rekursiv) als Ereignisse
+`create`, `modify`, `rename`, `delete`; eigene Änderungen desselben Clients
+werden serverseitig herausgefiltert. reichi Sync wertet den Inhalt nicht aus,
+sondern startet einen regulären Abgleich – ein verlorenes Ereignis kann daher
+nie zu einer falschen Löschung führen. Nach einer Unterbrechung liefert der
+Server verpasste Ereignisse nach (`resumed`); andernfalls gleicht die App
+einmal vollständig ab. Der Strom setzt voraus, dass die Funktion auf dem
+Server eingeschaltet ist; sonst bleibt es beim Abgleich im Intervall.
 
 ### Chunked und fortsetzbare Uploads
 
@@ -155,8 +171,6 @@ WebDAV-PUT-Rückfall findet nicht statt.
   (`<site>/s/<id>[/<passwort>]`).
 - Fehlercodes entsprechen `pkg/serializer/error.go` (40004, 40011, 40012,
   40013, 40016, 40020, 40022, 40044, 40051, 40076, 40077, 40080).
-- WebDAV-Konten mit Wurzel `cloudreve://my/<Ordner>` bilden den Ordner auf
-  `/dav/` ab (relativer Root).
 
 ### Grenzen
 
@@ -165,6 +179,8 @@ WebDAV-PUT-Rückfall findet nicht statt.
 - Keine Ordner-Freigaben mit eigenem Berechtigungsmodell; es werden nur
   Cloudreve-Share-Links erzeugt.
 - Läuft das Refresh-Token ab (≈ 180 Tage ohne Nutzung) oder wird es serverseitig
-  widerrufen, bleiben Listing und Download per WebDAV möglich. Uploads,
-  Freigaben und Kontoverwaltung benötigen eine erneute Anmeldung; unsichere
-  WebDAV-Schreibzugriffe werden nicht als Rückfall verwendet.
+  widerrufen, pausiert der Abgleich, bis du dich in den Einstellungen neu
+  anmeldest. Die Dateien auf dem Mac bleiben unverändert verfügbar.
+- Konten, die vor der Umstellung eingerichtet wurden, behalten ihr damals
+  angelegtes WebDAV-Konto auf dem Server; es wird nicht mehr benutzt und beim
+  Entfernen der Verbindung widerrufen.

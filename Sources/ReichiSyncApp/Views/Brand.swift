@@ -125,9 +125,19 @@ enum MarkGeometry {
 }
 
 private struct MarkShape: Shape {
-    let source: CGPath
+    enum Part {
+        case hexagon, cloud, arrow
+    }
+
+    let part: Part
 
     func path(in rect: CGRect) -> Path {
+        let source: CGPath
+        switch part {
+        case .hexagon: source = MarkGeometry.hexagon()
+        case .cloud: source = MarkGeometry.cloud()
+        case .arrow: source = MarkGeometry.arrow()
+        }
         let scale = min(rect.width, rect.height) / 100
         let transform = CGAffineTransform(translationX: rect.minX, y: rect.minY).scaledBy(x: scale, y: scale)
         return Path(source).applying(transform)
@@ -142,12 +152,12 @@ struct BrandMark: View {
 
     var body: some View {
         ZStack {
-            MarkShape(source: MarkGeometry.hexagon())
+            MarkShape(part: .hexagon)
                 .fill(ring, style: FillStyle(eoFill: true))
             ZStack {
-                MarkShape(source: MarkGeometry.cloud())
+                MarkShape(part: .cloud)
                     .fill(cloud)
-                MarkShape(source: MarkGeometry.arrow())
+                MarkShape(part: .arrow)
                     .stroke(Color.black, style: StrokeStyle(lineWidth: MarkGeometry.arrowLineWidth * size / 100, lineCap: .round, lineJoin: .round))
                     .blendMode(.destinationOut)
             }

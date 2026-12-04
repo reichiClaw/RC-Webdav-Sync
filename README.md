@@ -3,13 +3,14 @@
 Native macOS-App (macOS 14+, Apple Silicon und Intel), die einen lokalen Ordner
 bidirektional mit **Cloudreve** (Standardserver `https://reichi.cloud`) oder einem
 beliebigen WebDAV-Server (Nextcloud, ownCloud, Apache mod_dav, Synology …)
-synchronisiert. Die App läuft als Menüleisten-Programm; das Hauptfenster zeigt
-Übersicht, Aktivität, Konflikte, Freigaben und Einstellungen.
+synchronisiert. Die App läuft als Menüleisten-Programm im Design von
+reichi.cloud; das Hauptfenster zeigt Status, Aktivität, Konflikte und Freigaben.
 
-Mit Cloudreve kommen hinzu: **Chunked und fortsetzbare Uploads** über die
-Cloudreve-Upload-API (Abbrüche werden an der letzten bestätigten Stelle
-fortgesetzt), automatische Bereitstellung eines WebDAV-Kontos pro Gerät und
-**Freigabelinks** (mit Passwort, Ablauf, Download-Limit) direkt aus der App.
+Cloudreve wird vollständig über die **REST-API** angesprochen: Löschen
+(in den Cloudreve-Papierkorb), Umbenennen und Verschieben funktionieren in
+beide Richtungen, Änderungen auf dem Server kommen über den **Änderungsstrom**
+sofort an, Uploads sind **fortsetzbar** und **Freigabelinks** (mit Passwort,
+Ablauf, Download-Limit) entstehen direkt in der App.
 
 Oberste Regeln der Implementierung:
 
@@ -113,9 +114,9 @@ Deshalb gilt:
 
 | Bereich | Status |
 |---|---|
-| `ReichiSyncCore` (Engine, Planner, WebDAV-Client, Parser, SQLite-Store, Scanner, Cloudreve-Client, Chunk-Upload) | **Gebaut und getestet auf Linux**: `swift build`, `swift test` → **147 Tests, 0 Fehler** |
+| `ReichiSyncCore` (Engine, Planner, WebDAV-Client, Parser, SQLite-Store, Scanner, Cloudreve-Client, Chunk-Upload) | **Gebaut und getestet auf Linux**: `swift build`, `swift test` → **165 Tests, 0 Fehler** |
 | Integrationstests gegen WebDAV-Testumgebung | **Ausgeführt**: Fake-Server-Actor (alle 13 Sync-Szenarien aus der Anforderung) **und** echter HTTP-Server (`Scripts/dev-webdav-server.py`) inkl. 401-Behandlung, If-Match/If-None-Match, kompletter Engine-Lauf über HTTP |
-| Cloudreve-Integration | **Gegen Emulation getestet** (`dev-webdav-server.py --cloudreve`, gebaut nach Cloudreve-v4-Quellcode und API-Dokumentation): Login/2FA/Token-Refresh, WebDAV-Konten, Chunk-Upload, **Wiederaufnahme ohne erneutes Senden bestätigter Chunks**, abgelaufene Sitzung, lokale Änderung während des Uploads, Versionsprüfung (`previous`), Freigaben, Engine-Schwelle. **Eine echte Cloudreve-Instanz existiert noch nicht** – der erste Lauf gegen reichi.cloud muss die Annahmen in `docs/WEBDAV.md` (Abschnitt Cloudreve) bestätigen. |
+| Cloudreve-Integration | **Gegen Emulation getestet** (`dev-webdav-server.py --cloudreve`, gebaut nach Cloudreve-v4-Quellcode und API-Dokumentation): Login/2FA/Token-Refresh, Listing mit Paginierung, Löschen in den Papierkorb, Umbenennen/Verschieben, Änderungsstrom (SSE), Chunk-Upload, **Wiederaufnahme ohne erneutes Senden bestätigter Chunks**, abgelaufene Sitzung, lokale Änderung während des Uploads, Versionsprüfung (`previous`), Freigaben, Engine-Schwelle. **Eine echte Cloudreve-Instanz existiert noch nicht** – der erste Lauf gegen reichi.cloud muss die Annahmen in `docs/WEBDAV.md` (Abschnitt Cloudreve) bestätigen. |
 | `ReichiSync` (SwiftUI/AppKit-App, Menüleiste, Services) | **Geschrieben, auf Linux nur syntaktisch geprüft (`swiftc -parse`)**. Typprüfung, Build und manueller Test müssen auf einem Mac erfolgen (Schritte unten). |
 | `project.yml` (XcodeGen), `Scripts/build-app.sh`, Entitlements, Info.plist, Icon | Erstellt; App-Icon-PNGs generiert und geprüft. Nicht auf macOS ausgeführt. |
 | Szenario 14 (Fenster schließen → App läuft in Menüleiste weiter) | Implementiert in `AppDelegate.applicationShouldTerminateAfterLastWindowClosed` + `LSUIElement`; nur auf macOS prüfbar. |
@@ -176,8 +177,8 @@ Manuelle Prüfpunkte in der App (Erwartung in Klammern):
 9. „Beenden“ aus dem Menü → App wartet auf laufende Aktion, speichert Zustand,
    beendet sich; Neustart zeigt vorherige Listen und offene Konflikte.
 10. **Cloudreve**: Einrichtung mit E-Mail/Passwort (ggf. 2FA-Code), Server-Ordner
-    wählen → WebDAV-Konto „reichi Sync (<Mac>)“ erscheint in Cloudreve unter
-    *Verbinden & Zugriff*. Datei > 8 MB in den Ordner legen → „Aktivität“ zeigt
+    wählen. Datei im Web löschen oder umbenennen → erscheint innerhalb von
+    Sekunden auf dem Mac (Kopfzeile des Popovers zeigt „LIVE“). Datei > 8 MB in den Ordner legen → „Aktivität“ zeigt
     Upload mit Fortschritt; während des Uploads WLAN trennen → Fehler, nach
     Wiederverbindung setzt der nächste Durchgang ab dem letzten Chunk fort
     (Protokoll: „Upload von … wird fortgesetzt (Chunk n/m)“).
@@ -233,28 +234,23 @@ swift test --filter WebDAVClientHTTPTests   # echter HTTP-Server (Python 3 nöti
 
 ## Benutzung
 
-1. **Einrichtung**: Beim ersten Start erscheint der Assistent. Standard ist
-   **reichi.cloud / Cloudreve**: Server (vorbelegt `https://reichi.cloud`),
-   E-Mail und Passwort, ggf. 2FA-Code, Server-Ordner (neu anlegen oder
-   vorhandenes WebDAV-Konto), lokaler Ordner. reichi Sync legt über die
-   Cloudreve-API ein eigenes WebDAV-Konto für dieses Gerät an; das
-   Cloudreve-Passwort wird **nicht** gespeichert, im Schlüsselbund liegen nur
-   die Sitzungs-Tokens und das WebDAV-Passwort. Alternativ „Anderer
-   WebDAV-Server“ (URL, Benutzer/Passwort, Verbindungstest). Der Ordnerzugriff
-   wird als Security-Scoped Bookmark gespeichert.
-2. **Menüleiste**: Symbol je Zustand
-   – ✓ synchronisiert, ⟳ läuft, Wi-Fi-durchgestrichen offline, ‖ pausiert,
-   ⚠ Konflikte, ! Aufmerksamkeit (Fehler/Anmeldung/Bestätigung).
-   Popover: Status, letzter Abgleich, Ausstehend, Fortschritt, „Jetzt
-   synchronisieren“, Pause/Fortsetzen, Ordner im Finder, Aktivität, Konflikte,
-   Einstellungen, Beenden.
-3. **Hauptfenster**: Übersicht (Status, Kennzahlen, Verbindung, Diagnose),
-   Aktivität (Transfers mit Filter, Fehlerdetails, Wiederholen), Konflikte
-   (beide Versionen, „Beide behalten / Lokale Version verwenden /
-   Serverversion verwenden“), Freigaben (nur Cloudreve: Links erstellen,
-   kopieren, löschen), Einstellungen (Verbindung, Ordner, Intervall,
-   Ausschlüsse, Login-Item, Benachrichtigungen, Dock-Symbol und erneute
-   Cloudreve-Anmeldung).
+1. **Einrichtung** (zwei Schritte): Mit dem reichi.cloud-Konto anmelden
+   (E-Mail, Passwort, ggf. 2FA-Code), dann wählen, was auf den Mac soll
+   („Alle Dateien“ oder ein Ordner) und wohin. Das Passwort wird **nicht**
+   gespeichert; im Schlüsselbund liegt nur die Sitzung dieses Macs. Über
+   „Eigener Cloudreve-Server“ bzw. „WebDAV-Server verbinden“ lassen sich andere
+   Server nutzen. Der Ordnerzugriff wird als Security-Scoped Bookmark
+   gespeichert.
+2. **Menüleiste**: Die reichi.cloud-Bildmarke, bei Bedarf mit Zeichen für
+   läuft, pausiert, offline oder „bitte prüfen“. Das Popover zeigt den Zustand
+   in einem Satz, offene Entscheidungen (Anmeldung, Löschungen, Konflikte,
+   Fehler) mit je einer Schaltfläche, die zuletzt übertragenen Dateien sowie
+   „Ordner öffnen“, „Teilen“, Pause und „Jetzt abgleichen“.
+3. **Hauptfenster**: Status (Zustand, Kennzahlen, Verbindung), Aktivität
+   (Übertragungen mit Filter, Fehlerdetails, Wiederholen), Konflikte (beide
+   Versionen, „Beide behalten / Meine Version / Serverversion“) und Freigaben
+   (Links erstellen, kopieren, löschen). Die **Einstellungen** (⌘,) haben drei
+   Bereiche: Konto, Abgleich, Erweitert (Diagnose und Protokoll).
 4. **Wiederherstellung gelöschter Dateien**: Lokale Löschungen durch die App
    landen im macOS-Papierkorb. Falls das nicht möglich ist, im
    Wiederherstellungsbereich `~/Library/Containers/de.reichi.sync/Data/Library/Application Support/reichi Sync/Wiederherstellung/<Zeitstempel>/…`
@@ -291,9 +287,10 @@ Punkte, die die Anforderung offen ließ, wurden so entschieden:
 | Abfrageintervall | 60 s Standard, 30 s bis 15 min wählbar; zusätzlich Trigger bei Start, Aufwachen, Netzwerkrückkehr, FSEvents, manuell. |
 | Dock-Symbol | Standardmäßig reines Menüleisten-Programm (`LSUIElement`), optional Dock-Symbol in den Einstellungen. |
 | Speicherplatz | Downloads werden vor dem Start gegen freien Platz (+200 MB Reserve) geprüft; bei Platzmangel Pause mit Hinweis. |
-| Cloudreve-Anbindung | Hybrid: Listing, Download und Ordneranlage über WebDAV (`/dav/`); Uploads über die versionierte REST-Upload-API (`/api/v4`). Da Cloudreve DAV-Vorbedingungen ignoriert, bleiben Server-Löschungen und -Umbenennungen sicherheitshalber ausstehend. Bei abgelaufener API-Sitzung funktionieren Lesen und Herunterladen weiter; Schreibvorgänge warten auf eine erneute Anmeldung. |
+| Cloudreve-Anbindung | Ausschließlich REST (`/api/v4`) über `CloudreveRemoteClient`: Listing, Download über signierte Adressen, Ordner, Löschen, Umbenennen/Verschieben, Uploads. Der Validator ist die ID der Inhaltsversion (identisch zum früheren WebDAV-ETag, bestehende Abgleichsstände bleiben gültig). Bei abgelaufener Sitzung pausiert der Abgleich bis zur erneuten Anmeldung. |
 | Cloudreve-Upload-Sitzungen | Cloudreve bestimmt die Chunk-Größe seiner sicheren REST-Sitzung. Zustand pro Datei in `upload_sessions` (Sitzung, bestätigte Chunks, Größe/mtime/Hash); Fortsetzung nur bei unveränderter Datei und > 2 min Restlaufzeit, sonst Neustart. Signierte URLs und Upload-Credentials werden nicht persistiert. |
-| Cloudreve `If-Match` | Cloudreve wertet `If-Match`/`If-None-Match` bei DAV-PUT, DELETE und MOVE nicht atomar aus. Der Cloudreve-Hinweis setzt deshalb auch bei fehlgeschlagenem Ping `honorsIfMatch = false`. Uploads nutzen `previous` beziehungsweise den atomaren Existenzschutz der REST-API; DELETE/MOVE werden ohne gleichwertige Servervorbedingung nicht automatisch ausgeführt. |
+| Cloudreve Löschen/Verschieben | Cloudreve kennt keine atomaren Vorbedingungen für Löschen und Verschieben. Weil Gelöschtes im Papierkorb landet und Verschieben die Versionen behält (`allowsVerifiedMutations`), führt die Engine beides nach einer frischen Versionsprüfung aus; weicht die Serverversion ab, wird neu geplant. Uploads nutzen weiter `previous` bzw. den atomaren Existenzschutz. |
+| Cloudreve-Änderungsstrom | `GET /api/v4/file/events` (SSE). Ereignisse lösen nur einen regulären, vollständig geprüften Abgleich aus; ihr Inhalt wird nicht ausgewertet. Ist der Strom verbunden, läuft der Kontrollabgleich nur noch alle 15 Minuten; ohne Strom (ältere Server, Funktion abgeschaltet) gilt das eingestellte Intervall. |
 | Freigaben | Nur Einträge innerhalb des Sync-Ordners; Passwort alphanumerisch ≤ 32 Zeichen (Cloudreve-Vorgabe), Ablauf 1 h–30 d, Download-Limit; Link inkl. Passwort-Teil `…/s/<id>/<pw>` wird kopiert. Lokaler Cache der Freigaben in `shares`. |
 | App-Icon | Vorlage auf heller macOS-Kachel mit Verlauf/Schatten (`Scripts/generate-icon.py`). Liegt `Design/logo.svg` vor, wird das Logo **pro Icon-Größe verlustfrei aus dem SVG gerendert** (`pip3 install cairosvg` oder `brew install librsvg`); sonst dient `Design/logo.png` (256 px) als Raster-Vorlage. Im Repo liegt bisher nur das PNG – die SVG-Datei einfach als `Design/logo.svg` ablegen und das Skript erneut ausführen. |
 
@@ -310,7 +307,7 @@ Sources/ReichiSyncCore/
   Util/                        RelativePath, ExclusionRules, SHA256, SyncLogger
   Persistence/                 SQLiteDatabase, SyncStore (actor)
   WebDAV/                      WebDAVClient, MultiStatusParser, Modelle/Fehler
-  Cloudreve/                   CloudreveAPIClient (Login, Tokens, DAV-Konten, Upload-API, Freigaben), ResumableUpload
+  Cloudreve/                   CloudreveAPIClient (Login, Tokens, Dateien, Upload-API, Freigaben), CloudreveRemoteClient, CloudreveEventStream, ResumableUpload
   Local/                       LocalFileSystem, LocalScanner
   Sync/                        SyncPlanner, SyncEngine, RemoteEnumerator, RetryPolicy, SyncStatus
 Sources/ReichiSyncApp/         macOS-App (SwiftUI/AppKit), Services, Views, Ressourcen
