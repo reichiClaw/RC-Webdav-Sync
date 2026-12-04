@@ -79,6 +79,11 @@ public final class CloudreveRemoteClient: WebDAVClientProtocol, @unchecked Senda
 
     public func stat(_ rawPath: String) async throws -> RemoteItem? {
         let target = try uri(rawPath)
+        if rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty {
+            // Die Wurzel der Ablage lässt sich nicht einzeln abfragen (`file/info` lehnt sie ab).
+            guard let folder = try await mapped({ try await api.folderInfo(uri: target) }) else { return nil }
+            return Self.item(folder, rawPath: rawPath)
+        }
         guard let file = try await mapped({ try await api.fileInfo(uri: target) }) else { return nil }
         return Self.item(file, rawPath: rawPath)
     }

@@ -455,6 +455,9 @@ class Handler(BaseHTTPRequestHandler):
             local = uri_to_local((query.get("uri") or [""])[0])
             if local is None:
                 self._json(code=40001, msg="unknown uri")
+            elif os.path.normpath(local) == os.path.normpath(ROOT):
+                # Wie Cloudreve (dbfs.WithNotRoot): Die Wurzel ist nicht einzeln abfragbar.
+                self._json(code=403, msg="Not supported action")
             elif not os.path.exists(local) or local.endswith(".part"):
                 self._json(code=40016, msg="Path not exist")
             else:

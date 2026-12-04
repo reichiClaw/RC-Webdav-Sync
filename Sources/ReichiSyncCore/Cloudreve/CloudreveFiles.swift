@@ -127,6 +127,27 @@ extension CloudreveAPIClient {
         return file
     }
 
+    /// Beschreibt einen Ordner über die Kopfdaten seines Listings. Anders als `file/info`
+    /// funktioniert das auch für die Wurzel der Ablage (`cloudreve://my`), für die Cloudreve
+    /// die Einzelabfrage ablehnt. `nil`, wenn der Ordner nicht existiert.
+    public func folderInfo(uri: String) async throws -> CloudreveFile? {
+        let query = [URLQueryItem(name: "uri", value: uri), URLQueryItem(name: "page", value: "0"),
+                     URLQueryItem(name: "page_size", value: "50")]
+        let response = try await sendAuthorized("GET", "file", query: query)
+        if Self.isMissingObject(code: response.code) { return nil }
+        try check(response, context: "Ordner abfragen")
+        guard let data = response.data as? [String: Any], data["files"] is [[String: Any]] else {
+            throw CloudreveError.invalidResponse("Ordnerabfrage unvollständig")
+        }
+        if let raw = data["parent"] as? [String: Any], let parent = Self.parseFile(raw) {
+            guard parent.isFolder else { throw CloudreveError.invalidResponse("Die Adresse zeigt nicht auf einen Ordner") }
+            return parent
+        }
+        // Das Listing war erfolgreich, der Ordner existiert also; manche Versionen liefern
+        // für die Wurzel keine vollständigen Kopfdaten.
+        return CloudreveFile(id: uri, name: "", isFolder: true, uri: uri)
+    }
+
     /// `DELETE /api/v4/file` – verschiebt die Einträge in den Cloudreve-Papierkorb.
     /// Bereits fehlende Einträge gelten nicht als Fehler.
     public func deleteFiles(uris: [String]) async throws {
