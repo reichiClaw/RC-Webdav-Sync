@@ -11,45 +11,44 @@ struct SharesView: View {
     @State private var copiedID: String?
     @State private var shareToDelete: CloudreveShare?
 
+    private var canManage: Bool { model.isCloudreveAccount && model.cloudreveSignedIn }
+
     var body: some View {
-        VStack(spacing: 0) {
-            if !model.isCloudreveAccount {
-                ContentUnavailableView {
-                    Label("Freigaben nicht verfügbar", systemImage: "link.badge.plus")
-                } description: {
-                    Text("Freigabelinks lassen sich nur mit einer Cloudreve-Verbindung erstellen.")
-                }
-            } else if !model.cloudreveSignedIn {
-                ContentUnavailableView {
-                    Label("Anmeldung erforderlich", systemImage: "person.crop.circle.badge.exclamationmark")
-                } description: {
-                    Text("Die Cloudreve-Sitzung ist abgelaufen. Melde dich in den Einstellungen erneut an, um Freigaben zu verwalten. Der Abgleich der Dateien läuft weiter.")
-                } actions: {
-                    Button("Zu den Einstellungen") { model.selectedSection = .settings }
-                }
-            } else {
-                list
-            }
-        }
-        .navigationTitle("Freigaben")
-        .toolbar {
-            if model.isCloudreveAccount && model.cloudreveSignedIn {
-                ToolbarItem(placement: .primaryAction) {
+        Page(kicker: "Freigaben", title: "Hochladen. Teilen. Erledigt", scrolls: false) {
+            if canManage {
+                HStack(spacing: 8) {
+                    if model.sharesLoading { ProgressView().controlSize(.small) }
+                    Button {
+                        Task { await model.refreshShares() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise").frame(width: 14, height: 16)
+                    }
+                    .buttonStyle(BrandButtonStyle(kind: .quiet, compact: true))
+                    .disabled(model.sharesLoading)
+                    .help("Aktualisieren")
+                    .accessibilityLabel("Aktualisieren")
                     Button {
                         createPath = nil
                         showCreateSheet = true
                     } label: {
-                        Label("Neue Freigabe", systemImage: "plus")
+                        Label("Neuer Link", systemImage: "plus")
                     }
-                    .help("Freigabelink für eine Datei oder einen Ordner erstellen")
+                    .buttonStyle(BrandButtonStyle(kind: .primary, compact: true))
+                    .help("Link für eine Datei oder einen Ordner erstellen")
                 }
-                ToolbarItem {
-                    Button {
-                        Task { await model.refreshShares() }
-                    } label: {
-                        Label("Aktualisieren", systemImage: "arrow.clockwise")
+            }
+        } content: {
+            VStack(spacing: 0) {
+                Rectangle().fill(Theme.line).frame(height: 1)
+                if !model.isCloudreveAccount {
+                    EmptyState(title: "Nicht verfügbar", message: "Links zum Teilen gibt es nur mit einer reichi.cloud-Verbindung.")
+                } else if !model.cloudreveSignedIn {
+                    EmptyState(title: "Bitte neu anmelden", message: "Deine Anmeldung ist abgelaufen. Melde dich neu an, um Links zu verwalten.") {
+                        Button("Neu anmelden") { model.showSettings() }
+                            .buttonStyle(BrandButtonStyle(kind: .primary))
                     }
-                    .disabled(model.sharesLoading)
+                } else {
+                    list
                 }
             }
         }
@@ -71,8 +70,8 @@ struct SharesView: View {
                 Task { await model.refreshShares() }
             }
         }
-        .confirmationDialog("Freigabe löschen?", isPresented: Binding(get: { shareToDelete != nil }, set: { if !$0 { shareToDelete = nil } }), presenting: shareToDelete) { share in
-            Button("Freigabe löschen", role: .destructive) { Task { await model.deleteShare(share) } }
+        .confirmationDialog("Link löschen?", isPresented: Binding(get: { shareToDelete != nil }, set: { if !$0 { shareToDelete = nil } }), presenting: shareToDelete) { share in
+            Button("Link löschen", role: .destructive) { Task { await model.deleteShare(share) } }
             Button("Abbrechen", role: .cancel) {}
         } message: { share in
             Text("Der Link zu „\(share.name)“ funktioniert danach nicht mehr. Die Datei selbst bleibt erhalten.")
@@ -82,39 +81,37 @@ struct SharesView: View {
     @ViewBuilder
     private var list: some View {
         if model.shares.isEmpty {
-            ContentUnavailableView {
-                Label("Noch keine Freigaben", systemImage: "link")
-            } description: {
-                Text("Erstelle einen Link, um eine Datei oder einen Ordner aus deinem synchronisierten Ordner mit anderen zu teilen.")
-            } actions: {
-                Button("Neue Freigabe …") { createPath = nil; showCreateSheet = true }
-                    .buttonStyle(.borderedProminent)
+            EmptyState(title: "Noch keine Links", message: "Erstelle einen Link, um eine Datei oder einen Ordner aus deinem Ordner mit anderen zu teilen.") {
+                Button("Neuer Link …") { createPath = nil; showCreateSheet = true }
+                    .buttonStyle(BrandButtonStyle(kind: .primary))
             }
         } else {
-            List(model.shares) { share in
-                ShareRow(share: share, copied: copiedID == share.id) {
-                    model.copyToPasteboard(share.urlWithPassword.absoluteString)
-                    copiedID = share.id
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        if copiedID == share.id { copiedID = nil }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.shares) { share in
+                        ShareRow(share: share, copied: copiedID == share.id) {
+                            model.copyToPasteboard(share.urlWithPassword.absoluteString)
+                            copiedID = share.id
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                if copiedID == share.id { copiedID = nil }
+                            }
+                        } onDelete: {
+                            shareToDelete = share
+                        }
+                        .contextMenu {
+                            Button("Link kopieren") { model.copyToPasteboard(share.urlWithPassword.absoluteString) }
+                            Button("Im Browser öffnen") { NSWorkspace.shared.open(share.urlWithPassword) }
+                            if let path = relativePath(of: share) {
+                                Button("Im Finder zeigen") { model.reveal(path: path) }
+                            }
+                            Divider()
+                            Button("Link löschen …", role: .destructive) { shareToDelete = share }
+                        }
+                        Rectangle().fill(Theme.line).frame(height: 1).padding(.leading, 56)
                     }
-                } onDelete: {
-                    shareToDelete = share
                 }
-                .contextMenu {
-                    Button("Link kopieren") { model.copyToPasteboard(share.urlWithPassword.absoluteString) }
-                    Button("Im Browser öffnen") { NSWorkspace.shared.open(share.urlWithPassword) }
-                    if let path = relativePath(of: share) {
-                        Button("Im Finder zeigen") { model.reveal(path: path) }
-                    }
-                    Divider()
-                    Button("Freigabe löschen …", role: .destructive) { shareToDelete = share }
-                }
-            }
-            .listStyle(.inset)
-            .overlay(alignment: .top) {
-                if model.sharesLoading { ProgressView().controlSize(.small).padding(6) }
+                .padding(.horizontal, 18)
             }
         }
     }
@@ -138,68 +135,75 @@ struct ShareRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: share.isFolder ? "folder.fill" : "doc.fill")
-                .font(.title2)
-                .foregroundStyle(share.expired ? Color.secondary : Color.accentColor)
-                .frame(width: 28)
+            Image(systemName: share.isFolder ? "folder" : "doc")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(share.expired ? Theme.inkTertiary : Theme.accent)
+                .frame(width: 26, height: 26)
+                .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(share.name).font(.headline).lineLimit(1)
+                    Text(share.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
                     if share.isPrivate {
-                        Label("Passwort", systemImage: "lock.fill")
-                            .labelStyle(.iconOnly)
-                            .foregroundStyle(.secondary)
-                            .help("Passwortgeschützt" + (share.password.map { ": \($0)" } ?? ""))
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.inkTertiary)
+                            .help("Mit Passwort geschützt" + (share.password.map { ": \($0)" } ?? ""))
+                            .accessibilityLabel("Mit Passwort geschützt")
                     }
                     if share.expired {
-                        Text("abgelaufen")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(Color.red.opacity(0.85)))
-                            .foregroundStyle(.white)
+                        Text("ABGELAUFEN")
+                            .font(Theme.mono(9.5, weight: .bold))
+                            .foregroundStyle(Theme.danger)
                     }
                 }
                 Text(share.url.absoluteString)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .font(Theme.mono(11))
+                    .foregroundStyle(Theme.inkSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
-                HStack(spacing: 10) {
-                    Label("\(share.visited)", systemImage: "eye").help("Aufrufe")
-                    Label("\(share.downloaded)", systemImage: "arrow.down.circle").help("Downloads")
-                    if let remain = share.remainDownloads, remain >= 0 {
-                        Text("noch \(remain) Download\(remain == 1 ? "" : "s")")
-                    }
-                    if let expires = share.expires {
-                        Label(Formatters.dateTime(expires), systemImage: "clock")
-                    }
-                    if let created = share.createdAt {
-                        Text("erstellt \(Formatters.relative(created))")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Text(meta)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.inkTertiary)
+                    .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 8)
             Button {
                 onCopy()
             } label: {
                 Label(copied ? "Kopiert" : "Kopieren", systemImage: copied ? "checkmark" : "doc.on.doc")
             }
-            .controlSize(.small)
+            .buttonStyle(BrandButtonStyle(kind: .secondary, compact: true))
             .help("Link in die Zwischenablage kopieren")
-            Button(role: .destructive) {
+            Button {
                 onDelete()
             } label: {
-                Image(systemName: "trash")
+                Image(systemName: "trash").frame(width: 14, height: 16)
             }
-            .buttonStyle(.borderless)
-            .help("Freigabe löschen")
+            .buttonStyle(BrandButtonStyle(kind: .quiet, compact: true))
+            .help("Link löschen")
+            .accessibilityLabel("Link löschen")
         }
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+    }
+
+    private var meta: String {
+        var parts = ["\(share.visited) Aufrufe", "\(share.downloaded) Downloads"]
+        if let remain = share.remainDownloads, remain >= 0 {
+            parts.append("noch \(remain) Download\(remain == 1 ? "" : "s")")
+        }
+        if let expires = share.expires {
+            parts.append("gültig bis \(Formatters.dateTime(expires))")
+        }
+        if let created = share.createdAt {
+            parts.append("erstellt \(Formatters.relative(created))")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -238,8 +242,8 @@ struct CreateShareSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(createdURL == nil ? "Freigabelink erstellen" : "Link bereit")
-                .font(.title2.weight(.semibold))
+            Kicker("Teilen")
+            BrandHeadline(createdURL == nil ? "Link erstellen" : "Link bereit", size: 22)
             if let createdURL {
                 result(createdURL)
             } else {
@@ -251,7 +255,7 @@ struct CreateShareSheet: View {
                     Spacer()
                     Button(creating ? "Erstelle …" : "Link erstellen") { create() }
                         .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(BrandButtonStyle(kind: .primary))
                         .disabled(creating || path.isEmpty && !allowRootShare || (passwordProtected && password.isEmpty))
                 } else {
                     Spacer()
@@ -261,6 +265,8 @@ struct CreateShareSheet: View {
         }
         .padding(24)
         .frame(width: 480)
+        .background(Theme.background)
+        .tint(Theme.accent)
         .onAppear { path = initialPath ?? "" }
     }
 
@@ -276,7 +282,7 @@ struct CreateShareSheet: View {
                 Text("Datei oder Ordner").font(.subheadline.weight(.medium))
                 HStack {
                     Image(systemName: "doc.on.doc")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(Theme.accent)
                     Text(path.isEmpty ? (allowRootShare ? "Gesamter synchronisierter Ordner" : "Noch nichts ausgewählt") : path)
                         .font(.body.monospaced())
                         .lineLimit(1)
@@ -287,7 +293,7 @@ struct CreateShareSheet: View {
                     }
                 }
                 .padding(10)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
                 Text("Es wird der Stand auf dem Server geteilt. Lokale Änderungen erscheinen nach dem nächsten Abgleich auch im Link.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -318,7 +324,7 @@ struct CreateShareSheet: View {
             Toggle("Vorschau im Browser erlauben", isOn: $shareView)
             if let error {
                 Label(error, systemImage: "xmark.octagon.fill")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.danger)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -327,7 +333,7 @@ struct CreateShareSheet: View {
     private func result(_ url: URL) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(path.isEmpty ? "Ordner freigegeben" : "„\(RelativePath.name(of: path))“ freigegeben", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(Theme.ok)
                 .font(.headline)
             HStack {
                 Text(url.absoluteString)
@@ -339,10 +345,10 @@ struct CreateShareSheet: View {
                     model.copyToPasteboard(url.absoluteString)
                     copied = true
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(BrandButtonStyle(kind: .primary, compact: true))
             }
             .padding(10)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
             if passwordProtected {
                 Text("Das Passwort „\(password)“ ist Teil des Links. Ohne den Passwort-Teil muss es beim Öffnen eingegeben werden.")
                     .font(.caption)

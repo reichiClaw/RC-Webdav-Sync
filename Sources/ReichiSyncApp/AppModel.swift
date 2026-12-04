@@ -7,26 +7,24 @@ import ReichiSyncCore
 @MainActor
 final class AppModel: ObservableObject {
     enum Section: String, CaseIterable, Identifiable {
-        case overview, activity, conflicts, shares, settings
+        case overview, activity, conflicts, shares
         var id: String { rawValue }
 
         var title: String {
             switch self {
-            case .overview: return "Übersicht"
+            case .overview: return "Status"
             case .activity: return "Aktivität"
             case .conflicts: return "Konflikte"
             case .shares: return "Freigaben"
-            case .settings: return "Einstellungen"
             }
         }
 
         var symbol: String {
             switch self {
-            case .overview: return "rectangle.3.group"
+            case .overview: return "circle.hexagongrid"
             case .activity: return "arrow.up.arrow.down"
             case .conflicts: return "exclamationmark.triangle"
             case .shares: return "link"
-            case .settings: return "gearshape"
             }
         }
     }
@@ -56,6 +54,8 @@ final class AppModel: ObservableObject {
     @Published var sharesLoading = false
     /// Pfad, für den die Oberfläche das Freigabe-Formular öffnen soll.
     @Published var shareRequestPath: String?
+    /// `true`, solange der Server Änderungen sofort meldet (Cloudreve-Änderungsstrom).
+    @Published private(set) var liveUpdatesActive = false
 
     var needsSetup: Bool { isReady && account == nil && storeError == nil }
     var localRootURL: URL? { accessedRoot ?? account.map { URL(fileURLWithPath: $0.localRootPath, isDirectory: true) } }
@@ -75,6 +75,9 @@ final class AppModel: ObservableObject {
     private var connectivity: ConnectivityMonitor?
     private var wakeObserver: SleepWakeObserver?
     private var pollTask: Task<Void, Never>?
+    private var eventStream: CloudreveEventStream?
+    private var remoteChangeTask: Task<Void, Never>?
+    private var eventStreamConnectedOnce = false
     private var accessedRoot: URL?
     let keychain = KeychainStore()
     let bookmarks = BookmarkStore()
@@ -165,54 +168,61 @@ final class AppModel: ObservableObject {
         let generation = lifecycleGeneration
         await detachAndStopCurrentEngine()
         guard lifecycleGeneration == generation else { return }
-        let password: String
-        do {
-            guard let stored = try keychain.password(accountID: account.id) else {
-                var s = SyncStatus()
-                s.health = .paused
-                s.isPaused = true
-                s.pauseReason = .authenticationRequired
-                s.lastIssue = SyncIssue(
-                    message: "Für diese Verbindung ist kein lesbares Passwort im Schlüsselbund verfügbar. Bitte das Passwort in den Einstellungen erneut eingeben.",
-                    action: .checkCredentials
-                )
-                status = s
-                return
-            }
-            password = stored
-        } catch {
-            let message = error.localizedDescription
-            var s = SyncStatus()
-            s.health = .paused
-            s.isPaused = true
-            s.pauseReason = .authenticationRequired
-            s.lastIssue = SyncIssue(message: message, action: .checkCredentials)
-            status = s
-            presentedError = message
-            return
-        }
-        let client: WebDAVClient
-        do {
-            client = try WebDAVClient(baseURL: account.serverURL, credentials: WebDAVCredentials(username: account.username, password: password),
-                                      allowInsecureHTTP: account.allowInsecureHTTP, serverKindHint: account.isCloudreve ? .cloudreve : .generic)
-        } catch {
-            presentedError = (error as? WebDAVError)?.userDescription ?? error.localizedDescription
-            return
-        }
         let mapping: SyncMapping
         do {
             mapping = try await store.mapping(for: account)
         } catch {
             if lifecycleGeneration == generation {
-                presentedError = "Synchronisierungsstand konnte nicht geladen werden: \(error)"
+                presentedError = "Der Synchronisierungsstand konnte nicht geladen werden: \(error)"
             }
             return
         }
         guard lifecycleGeneration == generation else { return }
-        let api = makeCloudreveClient(for: account, lifecycleGeneration: generation)
+        let client: WebDAVClientProtocol
+        var api: CloudreveAPIClient?
         var uploadTransport: ResumableUploadTransport?
-        if let api, let rootURI = account.davAccountURI {
-            uploadTransport = CloudreveUploadTransport(api: api, dav: client, store: store, mappingID: mapping.id, rootURI: rootURI)
+        var streamRootURI: String?
+        if account.isCloudreve {
+            // Cloudreve: alle Zugriffe laufen über die REST-API mit der gespeicherten Sitzung.
+            guard let made = makeCloudreveClient(for: account, lifecycleGeneration: generation),
+                  let rootURI = account.davAccountURI else {
+                showStartupIssue("Die Verbindung zu reichi.cloud ist unvollständig. Bitte entferne sie in den Einstellungen und richte sie neu ein.",
+                                 reason: .authenticationRequired)
+                return
+            }
+            do {
+                let remote = try CloudreveRemoteClient(api: made, rootURI: rootURI)
+                let transport = CloudreveUploadTransport(api: made, dav: remote, store: store, mappingID: mapping.id, rootURI: rootURI)
+                transport.confirmsUploadsByMetadata = true
+                client = remote
+                uploadTransport = transport
+                api = made
+                streamRootURI = rootURI
+            } catch {
+                showStartupIssue((error as? CloudreveError)?.userDescription ?? error.localizedDescription, reason: .authenticationRequired)
+                return
+            }
+        } else {
+            let password: String
+            do {
+                guard let stored = try keychain.password(accountID: account.id) else {
+                    showStartupIssue("Für diese Verbindung liegt kein lesbares Passwort im Schlüsselbund. Bitte gib es in den Einstellungen neu ein.",
+                                     reason: .authenticationRequired)
+                    return
+                }
+                password = stored
+            } catch {
+                showStartupIssue(error.localizedDescription, reason: .authenticationRequired)
+                presentedError = error.localizedDescription
+                return
+            }
+            do {
+                client = try WebDAVClient(baseURL: account.serverURL, credentials: WebDAVCredentials(username: account.username, password: password),
+                                          allowInsecureHTTP: account.allowInsecureHTTP, serverKindHint: .generic)
+            } catch {
+                presentedError = (error as? WebDAVError)?.userDescription ?? error.localizedDescription
+                return
+            }
         }
         let config = SyncEngineConfiguration(
             deviceName: Host.current().localizedName ?? "Mac",
@@ -317,15 +327,82 @@ final class AppModel: ObservableObject {
         wakeObserver = SleepWakeObserver { [weak candidate] in
             Task { await candidate?.requestSync(trigger: .wake) }
         }
+        if let api, let streamRootURI {
+            startEventStream(api: api, rootURI: streamRootURI, generation: generation)
+        }
         let interval = max(15, account.pollInterval)
-        pollTask = Task { [weak candidate] in
+        pollTask = Task { @MainActor [weak self, weak candidate] in
+            var lastPoll = Date()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, let self, self.lifecycleGeneration == generation else { break }
+                // Meldet der Server Änderungen selbst, genügt ein seltener Kontrollabgleich.
+                if self.liveUpdatesActive, Date().timeIntervalSince(lastPoll) < Self.relaxedPollInterval { continue }
+                lastPoll = Date()
                 await candidate?.requestSync(trigger: .interval)
             }
         }
         await candidate.requestSync(trigger: .appStart)
+    }
+
+    /// Abstand der Kontrollabgleiche, solange der Änderungsstrom verbunden ist.
+    private static let relaxedPollInterval: TimeInterval = 15 * 60
+
+    private func showStartupIssue(_ message: String, reason: PauseReason) {
+        var s = SyncStatus()
+        s.health = .paused
+        s.isPaused = true
+        s.pauseReason = reason
+        s.lastIssue = SyncIssue(message: message, action: .checkCredentials)
+        status = s
+    }
+
+    // MARK: - Änderungsstrom (Cloudreve)
+
+    private func startEventStream(api: CloudreveAPIClient, rootURI: String, generation: UInt64) {
+        eventStreamConnectedOnce = false
+        let stream = CloudreveEventStream(api: api, rootURI: rootURI) { [weak self] signal in
+            Task { @MainActor [weak self] in
+                guard let self, self.lifecycleGeneration == generation else { return }
+                self.handleStreamSignal(signal)
+            }
+        }
+        eventStream = stream
+        stream.start()
+    }
+
+    private func handleStreamSignal(_ signal: CloudreveEventStream.Signal) {
+        switch signal {
+        case .connected(let resumed):
+            liveUpdatesActive = true
+            // Nach einer Unterbrechung ohne Nachlieferung einmal vollständig abgleichen.
+            if eventStreamConnectedOnce && !resumed { scheduleRemoteChangeSync(delay: 0.2) }
+            eventStreamConnectedOnce = true
+        case .changed:
+            scheduleRemoteChangeSync(delay: 1.5)
+        case .disconnected, .unavailable:
+            liveUpdatesActive = false
+        case .authenticationRequired:
+            liveUpdatesActive = false
+            cloudreveSignedIn = false
+        }
+    }
+
+    /// Fasst dicht aufeinanderfolgende Server-Ereignisse zu einem Abgleich zusammen.
+    private func scheduleRemoteChangeSync(delay: TimeInterval) {
+        remoteChangeTask?.cancel()
+        let generation = lifecycleGeneration
+        remoteChangeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.lifecycleGeneration == generation else { return }
+            await self.engine?.requestSync(trigger: .remoteChange)
+        }
+    }
+
+    /// Nach einer erneuten Anmeldung: Abgleich und Änderungsstrom wieder aufnehmen.
+    func resumeAfterSignIn() {
+        eventStream?.start()
+        Task { await engine?.requestSync(trigger: .manual) }
     }
 
     private func stopEngine() async {
@@ -339,6 +416,11 @@ final class AppModel: ObservableObject {
     private func detachAndStopCurrentEngine() async {
         pollTask?.cancel()
         pollTask = nil
+        remoteChangeTask?.cancel()
+        remoteChangeTask = nil
+        eventStream?.stop()
+        eventStream = nil
+        liveUpdatesActive = false
         watcher?.stop()
         watcher = nil
         connectivity?.stop()
@@ -531,7 +613,7 @@ final class AppModel: ObservableObject {
                 || oldAccount?.username != updated.username
                 || oldAccount?.allowInsecureHTTP != updated.allowInsecureHTTP
                 || (newPassword?.isEmpty == false)
-            if connectionChanged {
+            if connectionChanged && !updated.isCloudreve {
                 let effectivePassword: String
                 if let newPassword, !newPassword.isEmpty {
                     effectivePassword = newPassword
@@ -669,38 +751,25 @@ final class AppModel: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Wird von den Fenstern gesetzt (`openSettings()` aus der SwiftUI-Umgebung).
+    var openSettingsHandler: (() -> Void)?
+
+    func showSettings() {
+        NSApp.activate(ignoringOtherApps: true)
+        openSettingsHandler?()
+    }
+
+    func openWebsite() {
+        guard let url = account?.cloudreveSiteURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func quit() {
         NSApp.terminate(nil)
     }
 }
 
 extension SyncStatus {
-    /// SF Symbol für die Menüleiste.
-    var menuBarSymbol: String {
-        switch health {
-        case .synced: return "checkmark.circle"
-        case .syncing: return "arrow.triangle.2.circlepath"
-        case .offline: return "wifi.slash"
-        case .paused: return "pause.circle"
-        case .conflicts: return "exclamationmark.triangle"
-        case .attention: return "exclamationmark.circle"
-        case .setupRequired: return "gearshape"
-        }
-    }
-
-    /// Großes Symbol für Übersicht und Popover.
-    var statusSymbol: String {
-        switch health {
-        case .synced: return "checkmark.circle.fill"
-        case .syncing: return "arrow.triangle.2.circlepath.circle.fill"
-        case .offline: return "wifi.exclamationmark"
-        case .paused: return "pause.circle.fill"
-        case .conflicts: return "exclamationmark.triangle.fill"
-        case .attention: return "exclamationmark.circle.fill"
-        case .setupRequired: return "gearshape.circle.fill"
-        }
-    }
-
     /// Beschreibung für VoiceOver.
     var accessibilityDescription: String {
         "reichi Sync: \(headline)"

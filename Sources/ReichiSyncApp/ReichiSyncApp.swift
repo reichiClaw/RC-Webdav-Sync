@@ -12,25 +12,25 @@ struct ReichiSyncApp: App {
         Window("reichi Sync", id: "main") {
             MainWindow()
                 .environmentObject(model)
-                .frame(minWidth: 760, minHeight: 500)
+                .frame(minWidth: 780, minHeight: 520)
                 .onAppear {
                     appDelegate.model = model
                     model.openMainWindowHandler = { openWindow(id: "main") }
                     model.beginBootstrap()
                 }
         }
-        .defaultSize(width: 920, height: 600)
+        .defaultSize(width: 940, height: 640)
         .commands {
             CommandGroup(replacing: .newItem) {}
-            CommandMenu("Synchronisierung") {
-                Button("Jetzt synchronisieren") { model.syncNow() }
+            CommandMenu("Abgleich") {
+                Button("Jetzt abgleichen") { model.syncNow() }
                     .keyboardShortcut("r", modifiers: [.command])
                     .disabled(model.needsSetup)
-                Button(model.status.isPaused ? "Synchronisierung fortsetzen" : "Synchronisierung pausieren") { model.togglePause() }
+                Button(model.status.isPaused ? "Abgleich fortsetzen" : "Abgleich pausieren") { model.togglePause() }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .disabled(model.needsSetup)
                 Divider()
-                Button("Lokalen Ordner im Finder öffnen") { model.openLocalFolder() }
+                Button("Ordner im Finder öffnen") { model.openLocalFolder() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(model.needsSetup)
                 Divider()
@@ -46,8 +46,7 @@ struct ReichiSyncApp: App {
             MenuBarView()
                 .environmentObject(model)
         } label: {
-            Image(systemName: model.status.menuBarSymbol)
-                .symbolRenderingMode(.hierarchical)
+            Image(nsImage: MenuBarIcon.image(for: model.needsSetup ? .setupRequired : model.status.health))
                 .accessibilityLabel(model.status.accessibilityDescription)
         }
         .menuBarExtraStyle(.window)
@@ -55,7 +54,7 @@ struct ReichiSyncApp: App {
         Settings {
             SettingsView()
                 .environmentObject(model)
-                .frame(width: 560)
+                .frame(width: 580, height: 560)
         }
     }
 }

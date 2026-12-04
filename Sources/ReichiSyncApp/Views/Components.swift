@@ -1,90 +1,102 @@
 import SwiftUI
 import ReichiSyncCore
 
-/// Farbliche Zuordnung der Zustände (immer zusammen mit Symbol und Text verwendet).
-extension SyncHealth {
-    var tint: Color {
-        switch self {
-        case .synced: return .green
-        case .syncing: return .accentColor
-        case .offline: return .secondary
-        case .paused: return .secondary
-        case .conflicts: return .orange
-        case .attention: return .orange
-        case .setupRequired: return .accentColor
+// MARK: - Zustandstexte
+
+extension SyncStatus {
+    /// Kurze Überschrift im Markenton (ohne Schlusspunkt – den setzt `BrandHeadline`).
+    var brandHeadline: String {
+        switch health {
+        case .synced: return "Alles synchron"
+        case .syncing: return "Wird abgeglichen"
+        case .offline: return "Server nicht erreichbar"
+        case .paused:
+            switch pauseReason {
+            case .localRootMissing: return "Ordner nicht gefunden"
+            case .diskFull: return "Speicher voll"
+            case .authenticationRequired: return "Bitte neu anmelden"
+            default: return "Pausiert"
+            }
+        case .conflicts: return openConflicts == 1 ? "1 Konflikt offen" : "\(openConflicts) Konflikte offen"
+        case .attention: return pendingDeletions > 0 ? "Löschen bestätigen" : "Bitte kurz prüfen"
+        case .setupRequired: return "Noch nicht eingerichtet"
+        }
+    }
+
+    /// Ein Satz, der den Zustand erklärt und sagt, was als Nächstes passiert.
+    @MainActor
+    var brandDetail: String? {
+        switch health {
+        case .synced:
+            return "Letzter Abgleich \(Formatters.relative(lastSuccessfulSync))."
+        case .syncing:
+            if totalCount > 0 {
+                var text = "\(completedCount) von \(totalCount) erledigt"
+                if bytesTotal > 0 {
+                    text += " · \(Formatters.bytes.string(fromByteCount: bytesDone)) von \(Formatters.bytes.string(fromByteCount: bytesTotal))"
+                }
+                return text
+            }
+            return currentStep
+        case .offline:
+            if let retry = nextRetry {
+                return "Deine Dateien bleiben auf dem Mac verfügbar. Nächster Versuch \(Formatters.relative(retry))."
+            }
+            return "Deine Dateien bleiben auf dem Mac verfügbar. Der Abgleich läuft von selbst weiter."
+        case .paused:
+            return lastIssue?.message ?? "Änderungen werden gesammelt und nach dem Fortsetzen übertragen."
+        case .conflicts:
+            return "Beide Versionen sind gesichert. Entscheide, welche bleiben soll."
+        case .attention:
+            if pendingDeletions > 0 {
+                return "\(pendingDeletions) Einträge würden gelöscht. Es passiert nichts, bis du zustimmst."
+            }
+            if pendingCount > 0 && lastIssue == nil {
+                return "\(pendingCount) Übertragungen stehen noch aus."
+            }
+            return lastIssue?.message
+        case .setupRequired:
+            return "Melde dich an, um deine Dateien auf diesen Mac zu holen."
         }
     }
 }
 
-/// Große Statusanzeige mit Symbol, Überschrift und Detailtext.
-struct StatusHeader: View {
+// MARK: - Zustandskopf
+
+/// Kicker, Überschrift, Erklärung und Fortschritt.
+struct StatusHero: View {
     let status: SyncStatus
-    var compact = false
+    var kicker = "Status"
+    var size: CGFloat = 28
 
     var body: some View {
-        HStack(alignment: .top, spacing: compact ? 10 : 14) {
-            Image(systemName: status.statusSymbol)
-                .font(.system(size: compact ? 26 : 36))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(status.health.tint)
-                .symbolEffect(.pulse, options: .repeating, isActive: status.health == .syncing)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(status.headline)
-                    .font(compact ? .headline : .title2.weight(.semibold))
-                if let detail = detailText {
-                    Text(detail)
-                        .font(compact ? .caption : .subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Kicker(kicker)
+                StatusDot(color: status.health.tint, size: 7)
+            }
+            BrandHeadline(status.brandHeadline, size: size)
+            if let detail = status.brandDetail {
+                Text(detail)
+                    .font(.system(size: size > 22 ? 14 : 12.5))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if status.health == .syncing {
                 if let fraction = status.progressFraction {
-                    ProgressView(value: fraction)
-                        .progressViewStyle(.linear)
-                        .frame(maxWidth: compact ? 220 : 320)
+                    BrandProgressBar(fraction: fraction)
                         .padding(.top, 4)
-                        .accessibilityLabel("Fortschritt")
-                        .accessibilityValue("\(Int(fraction * 100)) Prozent")
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(Theme.accent)
+                        .padding(.top, 4)
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(status.accessibilityDescription)
-    }
-
-    private var detailText: String? {
-        switch status.health {
-        case .synced:
-            return "Letzter Abgleich \(Formatters.relative(status.lastSuccessfulSync))"
-        case .syncing:
-            if status.totalCount > 0 {
-                var text = "\(status.completedCount) von \(status.totalCount) Übertragungen"
-                if status.bytesTotal > 0 {
-                    text += " · \(Formatters.bytes.string(fromByteCount: status.bytesDone)) von \(Formatters.bytes.string(fromByteCount: status.bytesTotal))"
-                }
-                return text
-            }
-            return nil
-        case .offline:
-            if let retry = status.nextRetry {
-                return "Lokale Dateien bleiben verfügbar. Nächster Versuch \(Formatters.relative(retry))."
-            }
-            return "Lokale Dateien bleiben verfügbar. Die Synchronisierung wird automatisch fortgesetzt."
-        case .paused:
-            return status.lastIssue?.message ?? "Änderungen werden gesammelt und nach dem Fortsetzen übertragen."
-        case .conflicts:
-            return "Beide Versionen wurden erhalten. Bitte im Bereich „Konflikte“ entscheiden."
-        case .attention:
-            if status.pendingDeletions > 0 {
-                return "\(status.pendingDeletions) Einträge würden gelöscht. Bitte prüfen und bestätigen."
-            }
-            if status.pendingCount > 0 && status.lastIssue == nil {
-                return "\(status.pendingCount) Übertragungen stehen noch aus."
-            }
-            return status.lastIssue?.message
-        case .setupRequired:
-            return "Richte eine WebDAV-Verbindung ein, um zu beginnen."
-        }
     }
 }
 
@@ -95,12 +107,15 @@ struct InfoRow: View {
     var monospaced = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .foregroundStyle(.secondary)
-                .frame(width: 170, alignment: .leading)
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label.uppercased())
+                .font(Theme.mono(10, weight: .medium))
+                .tracking(1)
+                .foregroundStyle(Theme.inkTertiary)
+                .frame(width: 130, alignment: .leading)
             Text(value)
-                .font(monospaced ? .body.monospaced() : .body)
+                .font(monospaced ? Theme.mono(12) : .system(size: 13))
+                .foregroundStyle(Theme.ink)
                 .textSelection(.enabled)
                 .lineLimit(2)
                 .truncationMode(.middle)
@@ -111,83 +126,109 @@ struct InfoRow: View {
     }
 }
 
-/// Kennzahl mit Symbol für die Übersicht.
+/// Kennzahl für die Statusseite.
 struct MetricTile: View {
     let title: String
     let value: String
-    let symbol: String
-    var tint: Color = .accentColor
+    var tint: Color = Theme.ink
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label(title, systemImage: symbol)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .labelStyle(.titleAndIcon)
+            Text(title.uppercased())
+                .font(Theme.mono(10, weight: .medium))
+                .tracking(1)
+                .foregroundStyle(Theme.inkTertiary)
             Text(value)
-                .font(.title3.weight(.semibold))
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .card(padding: 12)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title): \(value)")
     }
 }
 
-/// Aufklappbare Diagnose mit technischen Details und Protokoll.
-struct DiagnosticsView: View {
-    @EnvironmentObject private var model: AppModel
-    @State private var expanded = false
+/// Hinweis, der eine Entscheidung oder Handlung braucht.
+struct AttentionCard<Actions: View>: View {
+    let symbol: String
+    let title: String
+    let message: String?
+    var tint: Color = Theme.warning
+    @ViewBuilder var actions: () -> Actions
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                if let issue = model.status.lastIssue, let detail = issue.detail {
-                    InfoRow(label: "Letzter Fehler (technisch)", value: detail, monospaced: true)
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 20)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let message, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                if let caps = model.status.capabilities {
-                    InfoRow(label: "Server", value: caps.serverSoftware ?? "unbekannt")
-                    InfoRow(label: "DAV-Klassen", value: caps.davClasses.sorted().joined(separator: ", ").ifEmpty("–"))
-                    InfoRow(label: "WebDAV-Sync (RFC 6578)", value: caps.supportsSyncCollection ? "unterstützt" : "nicht unterstützt – vollständige Bestandsaufnahme")
-                    InfoRow(label: "ETags", value: caps.strongETags ? "stark – bedingte Schreibzugriffe aktiv" : (caps.providesETags ? "schwach – Prüfung vor jedem Schreibzugriff" : "keine – Ersatzvalidator aus Datum und Größe"))
-                    InfoRow(label: "Serverseitiger Papierkorb", value: caps.likelyHasServerTrash ? "vermutlich vorhanden (Nextcloud/ownCloud)" : "unbekannt – keine Wiederherstellung auf dem Server zugesichert")
+                HStack(spacing: 8) {
+                    actions()
                 }
-                InfoRow(label: "Datenbank", value: AppPaths.database.path, monospaced: true)
-                InfoRow(label: "Protokoll", value: AppPaths.logFile.path, monospaced: true)
-                InfoRow(label: "Wiederherstellungsbereich", value: AppPaths.recovery.path, monospaced: true)
-                Divider()
-                Text("Protokoll (letzte Einträge)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(model.logEntries.suffix(200).reversed()) { entry in
-                            Text("\(entry.date.formatted(date: .omitted, time: .standard)) [\(entry.level.rawValue)] \(entry.category): \(entry.message)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(entry.level >= .warning ? Color.orange : Color.secondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-                .frame(height: 180)
-                HStack {
-                    Button("Protokollordner öffnen") {
-                        NSWorkspace.shared.activateFileViewerSelecting([AppPaths.logFile])
-                    }
-                    Button("Wiederherstellungsbereich öffnen") {
-                        try? FileManager.default.createDirectory(at: AppPaths.recovery, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(AppPaths.recovery)
-                    }
-                }
-                .controlSize(.small)
+                .padding(.top, 2)
             }
-            .padding(.top, 6)
-        } label: {
-            Label("Diagnose", systemImage: "stethoscope")
-                .font(.headline)
+        }
+        .card(padding: 12, accent: tint)
+    }
+}
+
+/// Technische Details und Protokoll (Einstellungen › Erweitert).
+struct DiagnosticsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let issue = model.status.lastIssue, let detail = issue.detail {
+                InfoRow(label: "Letzter Fehler", value: detail, monospaced: true)
+            }
+            if let caps = model.status.capabilities {
+                InfoRow(label: "Server", value: caps.serverSoftware ?? (model.isCloudreveAccount ? "Cloudreve" : "unbekannt"))
+                InfoRow(label: "Papierkorb", value: caps.likelyHasServerTrash ? "vorhanden – Gelöschtes lässt sich wiederherstellen" : "unbekannt")
+            }
+            if model.isCloudreveAccount {
+                InfoRow(label: "Änderungen", value: model.liveUpdatesActive ? "sofort (Live-Verbindung)" : "regelmäßige Abfrage")
+            }
+            InfoRow(label: "Datenbank", value: AppPaths.database.path, monospaced: true)
+            InfoRow(label: "Protokoll", value: AppPaths.logFile.path, monospaced: true)
+            InfoRow(label: "Sicherungen", value: AppPaths.recovery.path, monospaced: true)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(model.logEntries.suffix(200).reversed()) { entry in
+                        Text("\(entry.date.formatted(date: .omitted, time: .standard)) [\(entry.level.rawValue)] \(entry.category): \(entry.message)")
+                            .font(Theme.mono(10.5))
+                            .foregroundStyle(entry.level >= .warning ? Theme.warning : Theme.inkSecondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(8)
+            }
+            .frame(height: 170)
+            .background(Theme.background, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            HStack {
+                Button("Protokoll im Finder zeigen") {
+                    NSWorkspace.shared.activateFileViewerSelecting([AppPaths.logFile])
+                }
+                Button("Sicherungen öffnen") {
+                    try? FileManager.default.createDirectory(at: AppPaths.recovery, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(AppPaths.recovery)
+                }
+            }
+            .controlSize(.small)
         }
     }
 }
@@ -199,8 +240,8 @@ extension String {
 extension TransferDirection {
     var symbol: String {
         switch self {
-        case .upload: return "arrow.up.circle"
-        case .download: return "arrow.down.circle"
+        case .upload: return "arrow.up"
+        case .download: return "arrow.down"
         case .remoteDelete: return "trash"
         case .localDelete: return "trash"
         case .remoteMove, .localMove: return "arrow.turn.down.right"
@@ -247,10 +288,10 @@ extension TransferState {
 
     var tint: Color {
         switch self {
-        case .queued, .running: return .accentColor
-        case .succeeded: return .green
-        case .failed: return .red
-        case .skipped, .cancelled: return .secondary
+        case .queued, .running: return Theme.accent
+        case .succeeded: return Theme.ok
+        case .failed: return Theme.danger
+        case .skipped, .cancelled: return Theme.inkTertiary
         }
     }
 }
@@ -259,7 +300,7 @@ extension SuggestedAction {
     var title: String? {
         switch self {
         case .retry: return "Erneut versuchen"
-        case .checkCredentials: return "Zugangsdaten prüfen"
+        case .checkCredentials: return "Anmeldung prüfen"
         case .checkServer: return "Verbindung prüfen"
         case .freeDiskSpace: return "Speicherplatz freigeben"
         case .resolveConflict: return "Konflikt lösen"

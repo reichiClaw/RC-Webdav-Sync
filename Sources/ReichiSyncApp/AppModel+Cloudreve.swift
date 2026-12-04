@@ -8,7 +8,7 @@ private final class CloudreveAPIReference {
 }
 
 /// Cloudreve-spezifische Teile des App-Modells: Anmeldung, Token-Verwaltung,
-/// WebDAV-Konto-Bereitstellung, Chunk-Upload-Transport und Freigabelinks.
+/// Einrichtung und Freigabelinks.
 extension AppModel {
     /// Schlüsselbund-Eintrag für die Cloudreve-Tokens (JSON) einer Verbindung.
     nonisolated static func cloudreveTokenKey(accountID: String) -> String { accountID + ".cloudreve" }
@@ -58,64 +58,49 @@ extension AppModel {
         siteURL.appendingPathComponent("dav", isDirectory: true)
     }
 
-    /// Schließt die Einrichtung einer Cloudreve-Verbindung ab. Entweder wird ein vorhandenes
-    /// WebDAV-Konto verwendet oder ein neues für `newRemoteFolder` angelegt (Ordner wird bei
-    /// Bedarf erstellt). Danach läuft der Abgleich wie bei jeder WebDAV-Verbindung.
-    func completeCloudreveSetup(name: String, api: CloudreveAPIClient, email: String, existingAccount: CloudreveDavAccount?,
-                                newRemoteFolder: String?, folder: URL, allowInsecureHTTP: Bool) async throws {
+    /// Ordner der obersten Ebene in der Ablage (für die Auswahl bei der Einrichtung).
+    nonisolated func cloudreveTopLevelFolders(api: CloudreveAPIClient) async throws -> [String] {
+        try await api.listFiles(uri: "cloudreve://my/")
+            .filter(\.isFolder)
+            .map(\.name)
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Schließt die Einrichtung einer Cloudreve-Verbindung ab. `remoteFolder` ist der Ordner
+    /// in der Ablage, der abgeglichen wird (`/` für alles). Der Zugriff läuft ausschließlich
+    /// über die REST-API mit der Sitzung aus der Anmeldung; ein WebDAV-Konto ist nicht nötig.
+    func completeCloudreveSetup(name: String, api: CloudreveAPIClient, email: String, remoteFolder: String, folder: URL,
+                                allowInsecureHTTP: Bool) async throws {
         guard let store else { throw NSError(domain: "reichi", code: 1, userInfo: [NSLocalizedDescriptionKey: storeError ?? "Datenbank nicht verfügbar"]) }
         try validateSyncFolder(folder)
         let bookmarkData = try bookmarks.makeData(folder: folder)
-        let davAccount: CloudreveDavAccount
-        if let existingAccount {
-            davAccount = existingAccount
-        } else {
-            let rootURI = try CloudreveURI.validatedRootURI(folderPath: newRemoteFolder ?? "")
-            if rootURI != "cloudreve://my/" {
-                try await api.createFolder(uri: rootURI)
-            }
-            let device = Host.current().localizedName ?? "Mac"
-            davAccount = try await api.createDavAccount(name: "reichi Sync (\(device))", uri: rootURI)
+        let rootURI = try CloudreveURI.validatedRootURI(folderPath: remoteFolder)
+        if rootURI != "cloudreve://my/" {
+            try await api.makeFolder(uri: rootURI)
         }
-        let createdDavAccount = existingAccount == nil
-        do {
-        guard !davAccount.readonly else {
-            throw WebDAVError.invalidResponse("Das gewählte WebDAV-Konto ist schreibgeschützt. Bitte ein Konto mit Schreibzugriff wählen oder ein neues anlegen.")
-        }
-        _ = try CloudreveURI.fileURI(root: davAccount.uri, relativePath: "")
-        let davClient = try WebDAVClient(
-            baseURL: Self.davURL(for: api.siteURL),
-            credentials: WebDAVCredentials(
-                username: email.trimmingCharacters(in: .whitespacesAndNewlines),
-                password: davAccount.password
-            ),
-            allowInsecureHTTP: allowInsecureHTTP,
-            serverKindHint: .cloudreve
-        )
-        _ = try await davClient.probe()
-
+        // Prüft Lesezugriff auf den gewählten Ordner, bevor irgendetwas gespeichert wird.
+        _ = try await CloudreveRemoteClient(api: api, rootURI: rootURI).probe()
+        let mail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let newAccount = AccountConfiguration(
             name: name.isEmpty ? "reichi.cloud" : name,
             serverURL: Self.davURL(for: api.siteURL),
-            username: email.trimmingCharacters(in: .whitespacesAndNewlines),
+            username: mail,
             localRootPath: folder.standardizedFileURL.path,
             allowInsecureHTTP: allowInsecureHTTP,
             serverKind: .cloudreve,
             cloudreveSiteURL: api.siteURL,
-            cloudreveEmail: email.trimmingCharacters(in: .whitespacesAndNewlines),
-            davAccountID: davAccount.id,
-            davAccountManaged: createdDavAccount,
-            davAccountURI: davAccount.uri
+            cloudreveEmail: mail,
+            davAccountID: nil,
+            davAccountManaged: false,
+            davAccountURI: rootURI
         )
-        try keychain.savePassword(davAccount.password, accountID: newAccount.id, label: "reichi Sync – WebDAV (\(newAccount.name))")
+        guard let tokens = api.currentTokens else {
+            throw CloudreveError.authenticationRequired("Keine gültige Sitzung")
+        }
         do {
-            guard let tokens = api.currentTokens else {
-                throw CloudreveError.authenticationRequired("Keine gültige Sitzung")
-            }
             try saveCloudreveTokens(tokens, accountID: newAccount.id)
             try await store.saveAccount(newAccount)
         } catch {
-            try? keychain.deletePassword(accountID: newAccount.id)
             try? keychain.deletePassword(accountID: Self.cloudreveTokenKey(accountID: newAccount.id))
             throw error
         }
@@ -123,12 +108,6 @@ extension AppModel {
         setActiveAccount(newAccount)
         if newAccount.notificationsEnabled { await notifications.requestAuthorizationIfNeeded() }
         await startEngine(for: newAccount)
-        } catch {
-            if createdDavAccount {
-                try? await api.deleteDavAccount(id: davAccount.id)
-            }
-            throw error
-        }
     }
 
     // MARK: - Tokens
@@ -149,9 +128,8 @@ extension AppModel {
     }
 
     /// Erstellt den API-Client für eine Cloudreve-Verbindung aus den gespeicherten Tokens.
-    /// Ohne gültiges Refresh-Token bleibt der Client abgemeldet. Uploads und
-    /// Freigaben warten dann auf eine erneute Anmeldung; sichere WebDAV-Downloads
-    /// und Bestandsaufnahmen laufen weiter.
+    /// Ohne gültiges Refresh-Token bleibt der Client abgemeldet; der Abgleich
+    /// wartet dann auf eine erneute Anmeldung.
     func makeCloudreveClient(for account: AccountConfiguration, lifecycleGeneration generation: UInt64) -> CloudreveAPIClient? {
         guard account.isCloudreve, let site = account.cloudreveSiteURL else { return nil }
         var tokens: CloudreveTokens?
@@ -172,7 +150,7 @@ extension AppModel {
         let accountID = account.id
         do {
             let apiReference = CloudreveAPIReference()
-            let api = try CloudreveAPIClient(siteURL: site, tokens: tokens, allowInsecureHTTP: account.allowInsecureHTTP, onTokensChanged: { [weak self] updated in
+            let api = try CloudreveAPIClient(siteURL: site, tokens: tokens, allowInsecureHTTP: account.allowInsecureHTTP, clientID: account.id, onTokensChanged: { [weak self] updated in
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.lifecycleGeneration == generation,
@@ -210,6 +188,7 @@ extension AppModel {
             _ = try await api.verifyTwoFactor(sessionID: sessionID, otp: otp)
         }
         cloudreveSignedIn = api.isSignedIn
+        resumeAfterSignIn()
         await refreshShares()
     }
 

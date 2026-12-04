@@ -132,6 +132,15 @@ enum Formatters {
         return f.localizedString(for: date, relativeTo: Date())
     }
 
+    /// Knappe Zeitangabe für Listen („vor 3 Min.“).
+    static func short(_ date: Date?) -> String {
+        guard let date else { return "–" }
+        if abs(date.timeIntervalSinceNow) < 60 { return "gerade" }
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        return f.localizedString(for: date, relativeTo: Date())
+    }
+
     static func dateTime(_ date: Date?) -> String {
         guard let date else { return "–" }
         return date.formatted(date: .abbreviated, time: .shortened)

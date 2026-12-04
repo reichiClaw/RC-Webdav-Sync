@@ -24,95 +24,176 @@ struct SettingsView: View {
     @State private var chunkThresholdMB: Int = 8
     @State private var showReauth = false
 
+    private enum Pane: Hashable {
+        case account, sync, advanced
+    }
+
+    @State private var tab: Pane = .account
+
     var body: some View {
         Group {
             if model.needsSetup {
-                ContentUnavailableView {
-                    Label("Noch keine Verbindung", systemImage: "link.badge.plus")
-                } description: {
-                    Text("Richte zuerst im Hauptfenster eine WebDAV-Verbindung ein.")
+                EmptyState(title: "Noch nicht eingerichtet", message: "Melde dich zuerst im Hauptfenster an.") {
+                    Button("Hauptfenster öffnen") { model.showMainWindow() }
+                        .buttonStyle(BrandButtonStyle(kind: .primary))
                 }
             } else {
-                form
-            }
-        }
-        .navigationTitle("Einstellungen")
-        .onAppear { load() }
-        .onChange(of: model.account) { _, _ in load(force: true) }
-    }
-
-    private var form: some View {
-        Form {
-            if let account = model.account, account.isCloudreve {
-                Section("Cloudreve") {
-                    TextField("Bezeichnung", text: $name)
-                    LabeledContent("Server", value: account.cloudreveSiteURL?.absoluteString ?? "–")
-                    LabeledContent("Konto", value: account.cloudreveEmail ?? "–")
-                    LabeledContent("Server-Ordner", value: CloudreveURI.folderPath(from: account.davAccountURI ?? "cloudreve://my/"))
-                    LabeledContent("WebDAV-Konto", value: account.username)
+                VStack(spacing: 0) {
+                    TabView(selection: $tab) {
+                        accountTab
+                            .tabItem { Label("Konto", systemImage: "person.crop.circle") }
+                            .tag(Pane.account)
+                        syncTab
+                            .tabItem { Label("Abgleich", systemImage: "arrow.triangle.2.circlepath") }
+                            .tag(Pane.sync)
+                        advancedTab
+                            .tabItem { Label("Erweitert", systemImage: "wrench.and.screwdriver") }
+                            .tag(Pane.advanced)
+                    }
+                    Divider()
                     HStack {
-                        if model.cloudreveSignedIn {
-                            Label("Angemeldet – sichere Uploads und Freigaben verfügbar", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        } else {
-                            Label("Sitzung abgelaufen – Uploads und Freigaben sind pausiert; Downloads laufen weiter", systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                        if isDirty {
+                            Text("Ungespeicherte Änderungen")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Erneut anmelden …") { showReauth = true }
+                        Button("Verwerfen") { load(force: true) }
+                            .disabled(saving || !isDirty)
+                        Button(saving ? "Speichere …" : "Speichern") { save() }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(saving || !isDirty)
                     }
-                    .font(.callout)
-                    Text("Das Cloudreve-Passwort wird nicht gespeichert. Im Schlüsselbund liegen nur die Sitzungs-Tokens und das Passwort des WebDAV-Kontos, das reichi Sync für dieses Gerät angelegt hat.")
+                    .padding(12)
+                }
+            }
+        }
+        .tint(Theme.accent)
+        .onAppear {
+            load()
+            if model.isCloudreveAccount && !model.cloudreveSignedIn { tab = .account }
+        }
+        .onChange(of: model.account) { _, _ in load(force: true) }
+        .sheet(isPresented: $showReauth) { CloudreveReauthSheet() }
+        .alert("Hinweis", isPresented: Binding(get: { model.presentedError != nil }, set: { if !$0 { model.presentedError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.presentedError ?? "")
+        }
+    }
+
+    // MARK: Konto
+
+    private var accountTab: some View {
+        Form {
+            if let account = model.account, account.isCloudreve {
+                Section("reichi.cloud") {
+                    LabeledContent("Konto", value: account.cloudreveEmail ?? "–")
+                    LabeledContent("Server", value: account.cloudreveSiteURL?.host ?? "–")
+                    LabeledContent("Ordner dort", value: remoteFolderTitle(account))
+                    HStack {
+                        if model.cloudreveSignedIn {
+                            Label("Angemeldet", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(Theme.ok)
+                        } else {
+                            Label("Anmeldung abgelaufen – der Abgleich wartet", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(Theme.warning)
+                        }
+                        Spacer()
+                        Button(model.cloudreveSignedIn ? "Neu anmelden …" : "Anmelden …") { showReauth = true }
+                    }
+                    Text("Dein Passwort wird nicht gespeichert. Im Schlüsselbund liegt nur die Anmeldung dieses Macs.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .sheet(isPresented: $showReauth) { CloudreveReauthSheet() }
             } else {
-            Section("Verbindung") {
-                TextField("Bezeichnung", text: $name)
-                TextField("Server-Adresse (WebDAV-URL)", text: $serverURL)
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                TextField("Benutzername", text: $username)
-                    .textContentType(.username)
-                    .autocorrectionDisabled()
-                SecureField("Neues Passwort (leer lassen, um es zu behalten)", text: $newPassword)
-                    .textContentType(.password)
-                Toggle("Unverschlüsseltes HTTP erlauben (nur für Testserver)", isOn: $allowInsecureHTTP)
-                HStack {
-                    Button(testing ? "Prüfe …" : "Verbindung testen") { testConnection() }
-                        .disabled(testing || serverURL.isEmpty)
-                    if let testResult {
-                        Text(testResult)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                Section("Server") {
+                    TextField("Bezeichnung", text: $name)
+                    TextField("WebDAV-Adresse", text: $serverURL)
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                    TextField("Benutzername", text: $username)
+                        .textContentType(.username)
+                        .autocorrectionDisabled()
+                    SecureField("Neues Passwort (leer lassen, um es zu behalten)", text: $newPassword)
+                        .textContentType(.password)
+                    Toggle("Unverschlüsselte Verbindung erlauben (nur für Testserver)", isOn: $allowInsecureHTTP)
+                    HStack {
+                        Button(testing ? "Prüfe …" : "Verbindung testen") { testConnection() }
+                            .disabled(testing || serverURL.isEmpty)
+                        if let testResult {
+                            Text(testResult)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
                     }
                 }
-                Text("Das Passwort wird ausschließlich im Schlüsselbund gespeichert. Zertifikate werden regulär vom System geprüft.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
             }
 
-            Section("Lokaler Ordner") {
+            Section("Ordner auf diesem Mac") {
                 HStack {
                     Text(folderURL?.path ?? model.account?.localRootPath ?? "–")
                         .font(.body.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
+                    Button("Im Finder zeigen") { model.openLocalFolder() }
                     Button("Ändern …") {
                         if let url = model.chooseFolder() { folderURL = url }
                     }
                 }
-                Text("Wird der Ordner oder die Server-Adresse geändert, beginnt der Abgleich mit einem neuen gemeinsamen Stand. Es werden dabei keine Dateien gelöscht.")
+                Text("Wenn du den Ordner änderst, beginnt der Abgleich dort neu. Dabei wird nichts gelöscht.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Synchronisierung") {
-                Picker("Server abfragen alle", selection: $pollInterval) {
+            Section("Dieser Mac") {
+                Toggle("Beim Anmelden am Mac starten", isOn: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItem(enabled: $0) }))
+                if model.loginItemRequiresApproval {
+                    HStack {
+                        Text("Bitte bestätige den automatischen Start in den Systemeinstellungen.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Systemeinstellungen öffnen") { LoginItemManager.openSystemSettings() }
+                            .controlSize(.small)
+                    }
+                }
+                Toggle("Mitteilungen bei Konflikten und Fehlern", isOn: $notificationsEnabled)
+                Toggle("Symbol im Dock anzeigen", isOn: $model.showDockIcon)
+            }
+
+            Section {
+                Button("Verbindung entfernen …", role: .destructive) { confirmRemove = true }
+                    .confirmationDialog("Verbindung entfernen?", isPresented: $confirmRemove) {
+                        Button("Verbindung entfernen", role: .destructive) { Task { await model.removeAccount() } }
+                        Button("Abbrechen", role: .cancel) {}
+                    } message: {
+                        Text("Die Anmeldung und der Abgleichsstand werden entfernt. Deine Dateien bleiben auf dem Mac und auf dem Server, wie sie sind.")
+                    }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func remoteFolderTitle(_ account: AccountConfiguration) -> String {
+        let path = CloudreveURI.folderPath(from: account.davAccountURI ?? "cloudreve://my/")
+        return path == "/" || path.isEmpty ? "Alle Dateien" : path
+    }
+
+    // MARK: Abgleich
+
+    private var syncTab: some View {
+        Form {
+            Section("Tempo") {
+                if model.isCloudreveAccount {
+                    LabeledContent("Änderungen vom Server") {
+                        Label(model.liveUpdatesActive ? "sofort (Live-Verbindung)" : "per Abfrage",
+                              systemImage: model.liveUpdatesActive ? "bolt.fill" : "clock")
+                            .foregroundStyle(model.liveUpdatesActive ? Theme.ok : Color.secondary)
+                    }
+                }
+                Picker(model.isCloudreveAccount ? "Abfrage ohne Live-Verbindung alle" : "Server abfragen alle", selection: $pollInterval) {
                     Text("30 Sekunden").tag(30.0)
                     Text("60 Sekunden").tag(60.0)
                     Text("2 Minuten").tag(120.0)
@@ -120,62 +201,34 @@ struct SettingsView: View {
                     Text("15 Minuten").tag(900.0)
                 }
                 Stepper("Gleichzeitige Übertragungen: \(maxConcurrent)", value: $maxConcurrent, in: 1...8)
-                if model.isCloudreveAccount {
-                    LabeledContent("Uploads", value: "Cloudreve-API (versioniert und fortsetzbar)")
-                    Text("Cloudreve wertet WebDAV If-Match nicht aus. Deshalb verwendet reichi Sync für alle Uploads den atomar versionierten API-Pfad.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Stepper("Löschschutz ab \(deletionThreshold) Einträgen", value: $deletionThreshold, in: 5...500, step: 5)
-                Text("Werden in einem Durchgang mindestens so viele Einträge (oder mehr als 20 % des Bestands) gelöscht, wartet reichi Sync auf deine Bestätigung.")
+            }
+
+            Section("Schutz vor versehentlichem Löschen") {
+                Stepper("Nachfragen ab \(deletionThreshold) Löschungen", value: $deletionThreshold, in: 5...500, step: 5)
+                Text("Würden auf einmal so viele Einträge (oder mehr als 20 % deiner Dateien) gelöscht, wartet reichi Sync auf deine Zustimmung.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("Ausschlüsse") {
+            Section("Nicht abgleichen") {
                 TextEditor(text: $exclusions)
                     .font(.body.monospaced())
                     .frame(minHeight: 90)
-                Text("Ein Muster pro Zeile, z. B. `*.tmp`, `node_modules`, `/Cache` (nur auf oberster Ebene). Systemdateien wie .DS_Store, ._*, Thumbs.db und temporäre Dateien werden immer ausgeschlossen.")
+                Text("Ein Muster pro Zeile, z. B. `*.tmp`, `node_modules` oder `/Cache` (nur ganz oben). Systemdateien wie .DS_Store werden nie abgeglichen.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Section("System") {
-                Toggle("Bei der Anmeldung starten", isOn: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItem(enabled: $0) }))
-                if model.loginItemRequiresApproval {
-                    HStack {
-                        Text("Der Start bei der Anmeldung muss in den Systemeinstellungen bestätigt werden.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("Systemeinstellungen öffnen") { LoginItemManager.openSystemSettings() }
-                            .controlSize(.small)
-                    }
-                }
-                Toggle("Benachrichtigungen bei Konflikten und Fehlern", isOn: $notificationsEnabled)
-                Toggle("Symbol im Dock anzeigen", isOn: $model.showDockIcon)
-            }
-
-            Section {
-                HStack {
-                    Button(role: .destructive) { confirmRemove = true } label: {
-                        Text("Verbindung entfernen …")
-                    }
-                    .confirmationDialog("Verbindung entfernen?", isPresented: $confirmRemove) {
-                        Button("Verbindung entfernen", role: .destructive) { Task { await model.removeAccount() } }
-                        Button("Abbrechen", role: .cancel) {}
-                    } message: {
-                        Text("Zugangsdaten und Synchronisierungsstand werden entfernt. Deine Dateien bleiben lokal und auf dem Server unverändert.")
-                    }
-                    Spacer()
-                    Button("Zurücksetzen") { load(force: true) }
-                    Button(saving ? "Speichere …" : "Speichern") { save() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(saving || !isDirty)
-                }
-            }
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: Erweitert
+
+    private var advancedTab: some View {
+        ScrollView {
+            DiagnosticsView()
+                .padding(20)
+        }
     }
 
     private var isDirty: Bool {
@@ -248,7 +301,7 @@ struct SettingsView: View {
                 } else {
                     guard let account = model.account,
                           let stored = try KeychainStore().password(accountID: account.id) else {
-                        testResult = "Bitte Passwort eingeben."
+                        testResult = "Bitte gib das Passwort ein."
                         return
                     }
                     pw = stored
@@ -276,31 +329,34 @@ struct CloudreveReauthSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Bei Cloudreve anmelden").font(.title2.weight(.semibold))
-            Text("Konto: \(model.account?.cloudreveEmail ?? "–")")
-                .foregroundStyle(.secondary)
+            Kicker("Anmeldung")
+            BrandHeadline("Neu anmelden", size: 22)
+            Text(model.account?.cloudreveEmail ?? "–")
+                .foregroundStyle(Theme.inkSecondary)
             SecureField("Passwort", text: $password)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { if !password.isEmpty { submit() } }
             if needsOTP {
-                TextField("Bestätigungscode (2FA)", text: $otp)
+                TextField("Code aus deiner Authenticator-App", text: $otp)
                     .textFieldStyle(.roundedBorder)
                     .textContentType(.oneTimeCode)
             }
             if let error {
-                Label(error, systemImage: "xmark.octagon.fill").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Button("Abbrechen") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button(working ? "Anmeldung …" : "Anmelden") { submit() }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(BrandButtonStyle(kind: .primary))
                     .disabled(working || password.isEmpty || (needsOTP && otp.count < 6))
             }
         }
         .padding(24)
         .frame(width: 420)
+        .background(Theme.background)
+        .tint(Theme.accent)
     }
 
     private func submit() {

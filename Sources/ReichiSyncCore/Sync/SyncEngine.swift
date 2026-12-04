@@ -2,7 +2,7 @@ import Foundation
 
 /// Auslöser eines Abgleichs (für Protokoll und Priorisierung).
 public enum SyncTrigger: String, Sendable {
-    case appStart, manual, interval, localChange, wake, connectivityRestored, retry, followUp, conflictResolution
+    case appStart, manual, interval, localChange, remoteChange, wake, connectivityRestored, retry, followUp, conflictResolution
 }
 
 /// Konfiguration der Engine.
