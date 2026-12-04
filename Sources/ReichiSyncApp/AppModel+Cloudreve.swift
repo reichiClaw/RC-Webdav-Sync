@@ -311,6 +311,7 @@ extension AppModel {
     /// Öffnet einen Dateiauswahldialog, der auf den synchronisierten Ordner beschränkt ist.
     func chooseItemToShare() -> String? {
         guard let root = localRootURL else { return nil }
+        Self.resetSavedPanelState()
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true

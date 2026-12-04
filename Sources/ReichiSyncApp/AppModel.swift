@@ -713,7 +713,9 @@ final class AppModel: ObservableObject {
     /// Eine verschachtelte modale Schleife mitten in einer SwiftUI-Aktion kann die
     /// Oberfläche blockieren.
     func chooseFolder(prompt: String = "Ordner auswählen") async -> URL? {
+        Self.resetSavedPanelState()
         let panel = NSOpenPanel()
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -731,6 +733,17 @@ final class AppModel: ObservableObject {
         }
         SyncLogger.shared.info("app", "Ordnerauswahl beendet (\(response == .OK ? "Ordner gewählt" : "abgebrochen"))")
         return response == .OK ? panel.url : nil
+    }
+
+    /// Verwirft den von macOS gemerkten Zustand der Dateiauswahl (letzter Ordner, Größe,
+    /// Seitenleiste). Ein beschädigter Eintrag – etwa nach einem erzwungenen Beenden bei
+    /// offener Auswahl – kann den Auswahldialog des Systems zum Absturz bringen.
+    static func resetSavedPanelState() {
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("NSNav") || key.hasPrefix("NSOSPLastRootDirectory") || key.hasPrefix("NSWindow Frame NSNav") {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// Zählt die sichtbaren Einträge eines Ordners, ohne die Oberfläche aufzuhalten.
