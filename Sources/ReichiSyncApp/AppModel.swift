@@ -709,15 +709,34 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func chooseFolder(prompt: String = "Ordner auswählen") -> URL? {
+    /// Zeigt die Ordnerauswahl als Blatt am aktiven Fenster. Bewusst ohne `runModal()`:
+    /// Eine verschachtelte modale Schleife mitten in einer SwiftUI-Aktion kann die
+    /// Oberfläche blockieren.
+    func chooseFolder(prompt: String = "Ordner auswählen") async -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.prompt = prompt
-        panel.message = "Wähle den Ordner, der mit dem Server synchronisiert werden soll."
-        return panel.runModal() == .OK ? panel.url : nil
+        panel.message = "Wähle den Ordner, der mit dem Server abgeglichen werden soll."
+        NSApp.activate(ignoringOtherApps: true)
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            response = await panel.beginSheetModal(for: window)
+        } else {
+            response = await panel.begin()
+        }
+        return response == .OK ? panel.url : nil
+    }
+
+    /// Zählt die sichtbaren Einträge eines Ordners, ohne die Oberfläche aufzuhalten.
+    nonisolated func visibleEntryCount(in folder: URL) async -> Int {
+        await Task.detached(priority: .utility) {
+            let keys: [URLResourceKey] = []
+            let entries = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+            return entries.count
+        }.value
     }
 
     // MARK: - Start bei Anmeldung

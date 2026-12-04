@@ -20,6 +20,8 @@ struct SetupAssistantView: View {
     @State private var working = false
     @State private var errorText: String?
     @State private var folder: URL?
+    @State private var folderEntryCount = 0
+    @State private var choosingFolder = false
 
     // reichi.cloud / Cloudreve
     @State private var showServerField = false
@@ -253,10 +255,9 @@ struct SetupAssistantView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Button(folder == nil ? "Auswählen …" : "Ändern …") {
-                    if let url = model.chooseFolder(prompt: "Diesen Ordner verwenden") { folder = url }
-                }
-                .buttonStyle(BrandButtonStyle(kind: .secondary, compact: true))
+                Button(folder == nil ? "Auswählen …" : "Ändern …") { chooseFolder() }
+                    .buttonStyle(BrandButtonStyle(kind: .secondary, compact: true))
+                    .disabled(choosingFolder || working)
             }
             .card(padding: 10)
             if let note = folderNote {
@@ -282,12 +283,22 @@ struct SetupAssistantView: View {
     }
 
     private var folderNote: String? {
-        guard let folder else {
+        guard folder != nil else {
             return "Am besten ein neuer, leerer Ordner – zum Beispiel „reichi.cloud“ in deinem Benutzerordner."
         }
-        let count = (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.filter { !$0.hasPrefix(".") }.count ?? 0
-        guard count > 0 else { return nil }
-        return "Der Ordner enthält schon \(count) Einträge. Sie werden mit dem Server zusammengeführt; es wird dabei nichts gelöscht."
+        guard folderEntryCount > 0 else { return nil }
+        return "Der Ordner enthält schon \(folderEntryCount) Einträge. Sie werden mit dem Server zusammengeführt; es wird dabei nichts gelöscht."
+    }
+
+    private func chooseFolder() {
+        choosingFolder = true
+        Task { @MainActor in
+            defer { choosingFolder = false }
+            guard let url = await model.chooseFolder(prompt: "Diesen Ordner verwenden") else { return }
+            folder = url
+            folderEntryCount = 0
+            folderEntryCount = await model.visibleEntryCount(in: url)
+        }
     }
 
     // MARK: Bausteine

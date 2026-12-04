@@ -140,7 +140,9 @@ struct SettingsView: View {
                     Spacer()
                     Button("Im Finder zeigen") { model.openLocalFolder() }
                     Button("Ändern …") {
-                        if let url = model.chooseFolder() { folderURL = url }
+                        Task { @MainActor in
+                            if let url = await model.chooseFolder() { folderURL = url }
+                        }
                     }
                 }
                 Text("Wenn du den Ordner änderst, beginnt der Abgleich dort neu. Dabei wird nichts gelöscht.")
