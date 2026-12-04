@@ -11,7 +11,8 @@ getestet wird.
 
 Mit `--cloudreve` emuliert der Server zusätzlich die für reichi Sync relevanten
 Teile der Cloudreve-v4-REST-API (Ping, Anmeldung/Token, WebDAV-Konten,
-Upload-Sitzungen mit Chunks, Freigaben) und verhält sich wie Cloudreve-WebDAV
+Dateiliste/-info, Papierkorb-Löschung, Verschieben/Umbenennen, signierte Downloads,
+Änderungsstrom per SSE, Upload-Sitzungen mit Chunks, Freigaben) und verhält sich wie Cloudreve-WebDAV
 (ETag = Entity-ID, `If-Match` wird ignoriert). Test-Hooks unter `/__test/…`
 erlauben Fehlerinjektion für Wiederaufnahme-Tests.
 
@@ -27,6 +28,7 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -68,6 +70,65 @@ FAIL_CHUNKS = set()   # Chunk-Indizes, bei denen die Verbindung einmalig abgebro
 DROP_AFTER_COMMIT_CHUNKS = set()  # Antwort erst nach erfolgreichem Commit verlieren
 REFRESH_DELAY = {"seconds": 0.0}  # Test-Hook: laufenden Token-Refresh blockieren
 COUNTER = {"value": 0}
+LIST_PAGE_SIZE = 100
+TRASH = None          # Ordner außerhalb von ROOT; nimmt per REST gelöschte Einträge auf
+DOWNLOAD_TOKENS = {}  # signiertes Token -> (lokaler Pfad, Ablauf)
+SUBSCRIBERS = {}      # Client-ID -> {"queue": Queue, "online": bool, "generation": int}
+KEEPALIVE = {"seconds": 30.0}
+FAIL_ROUTES = {}      # API-Pfad -> verbleibende Anzahl künstlicher Fehlerantworten
+
+
+def file_id(path):
+    """Stabile Objekt-ID: bleibt bei Umbenennen und Verschieben gleich (Inode)."""
+    return "f%x" % os.stat(path).st_ino
+
+
+def local_to_uri(path):
+    rel = os.path.relpath(path, ROOT)
+    root = DAV_ROOT_URI.rstrip("/")
+    if rel == ".":
+        return root + "/" if root.endswith(":/") or root == "cloudreve://my" else root
+    return root + "/" + "/".join(urllib.parse.quote(p, safe="") for p in rel.split(os.sep))
+
+
+def iso_ms(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts)) + (".%03dZ" % int(round((ts % 1) * 1000) % 1000))
+
+
+def file_response(path):
+    st = os.stat(path)
+    is_dir = os.path.isdir(path)
+    data = {"type": 1 if is_dir else 0, "id": file_id(path),
+            "name": "" if path == ROOT else os.path.basename(path),
+            "created_at": iso_ms(st.st_mtime), "updated_at": iso_ms(st.st_mtime),
+            "size": 0 if is_dir else st.st_size, "metadata": {}, "path": local_to_uri(path), "owned": True}
+    if not is_dir:
+        data["primary_entity"] = compute_etag(path).strip('"')
+    return data
+
+
+def move_etags(source, dest):
+    """Verschieben erhält bei Cloudreve die Inhaltsversion – ETags wandern mit."""
+    src_rel = os.path.relpath(source, ROOT)
+    dst_rel = os.path.relpath(dest, ROOT)
+    with LOCK:
+        for key in list(ETAGS.keys()):
+            if key == src_rel or key.startswith(src_rel + "/"):
+                ETAGS[dst_rel + key[len(src_rel):]] = ETAGS.pop(key)
+
+
+def emit_event(kind, fid, source, dest="", origin=None):
+    """Verteilt ein Dateiereignis an alle Abonnenten außer dem Verursacher."""
+    event = {"type": kind, "file_id": fid, "from": source, "to": dest}
+    with LOCK:
+        targets = [(cid, sub) for cid, sub in SUBSCRIBERS.items() if cid != origin]
+    for _, sub in targets:
+        sub["queue"].put(event)
+
+
+def rel_event_path(path):
+    rel = os.path.relpath(path, ROOT)
+    return "/" if rel == "." else "/" + rel.replace(os.sep, "/")
 
 
 def log(msg):
@@ -279,6 +340,30 @@ class Handler(BaseHTTPRequestHandler):
                 REFRESH_DELAY["seconds"] = max(0.0, float(body.get("seconds", 0)))
             self._send(204)
             return True
+        if path == "/__test/emit":
+            emit_event(body.get("type", "modify"), body.get("file_id", "x"), body.get("from", "/"), body.get("to", ""))
+            self._send(204)
+            return True
+        if path == "/__test/drop-streams":
+            with LOCK:
+                for sub in SUBSCRIBERS.values():
+                    sub["generation"] += 1
+            self._send(204)
+            return True
+        if path == "/__test/subscribers":
+            with LOCK:
+                data = [{"id": cid, "online": sub["online"]} for cid, sub in SUBSCRIBERS.items()]
+            self._send(200, json.dumps(data).encode(), {"Content-Type": "application/json"})
+            return True
+        if path == "/__test/fail-route":
+            with LOCK:
+                FAIL_ROUTES[body.get("path", "")] = int(body.get("count", 1))
+            self._send(204)
+            return True
+        if path == "/__test/trash":
+            data = sorted(n.split("-", 1)[1] for n in os.listdir(TRASH))
+            self._send(200, json.dumps(data).encode(), {"Content-Type": "application/json"})
+            return True
         if path == "/__test/sessions":
             with LOCK:
                 data = [{"id": k, "received": sorted(v["received"]), "uri": v["uri"]} for k, v in UPLOAD_SESSIONS.items()]
@@ -326,10 +411,137 @@ class Handler(BaseHTTPRequestHandler):
             self._json(data=self._issue_tokens())
             return True
 
+        m = re.match(r"^/api/v4/file/content/([^/]+)$", path)
+        if m and self.command in ("GET", "HEAD"):
+            return self._signed_content(m.group(1))
+
         if not self._bearer_ok():
             self._read_body()
             self._json(code=401, msg="Login required", status=401)
             return True
+
+        with LOCK:
+            remaining = FAIL_ROUTES.get(path, 0)
+            if remaining > 0:
+                FAIL_ROUTES[path] = remaining - 1
+        if remaining > 0:
+            self._read_body()
+            self._json(code=50001, msg="Injected failure", status=500)
+            return True
+
+        client_id = self.headers.get("X-Cr-Client-Id")
+
+        if path == "/api/v4/file" and self.command == "GET":
+            local = uri_to_local((query.get("uri") or [""])[0])
+            if local is None or not os.path.isdir(local):
+                self._json(code=40016, msg="Path not exist")
+                return True
+            names = sorted(n for n in os.listdir(local) if n != ETAG_FILE and not n.endswith(".part"))
+            token = (query.get("next_page_token") or [""])[0]
+            offset = int(token) if token.isdigit() else 0
+            requested = int((query.get("page_size") or ["0"])[0] or 0)
+            size = min(requested, LIST_PAGE_SIZE) if requested > 0 else LIST_PAGE_SIZE
+            window = names[offset:offset + size]
+            pagination = {"page": 0, "page_size": size, "is_cursor": True}
+            if offset + size < len(names):
+                pagination["next_token"] = str(offset + size)
+            self._json(data={"files": [file_response(os.path.join(local, n)) for n in window],
+                             "parent": file_response(local), "pagination": pagination,
+                             "props": {"max_page_size": LIST_PAGE_SIZE}, "context_hint": None,
+                             "mixed_type": False})
+            return True
+
+        if path == "/api/v4/file/info" and self.command == "GET":
+            local = uri_to_local((query.get("uri") or [""])[0])
+            if local is None:
+                self._json(code=40001, msg="unknown uri")
+            elif not os.path.exists(local) or local.endswith(".part"):
+                self._json(code=40016, msg="Path not exist")
+            else:
+                self._json(data=file_response(local))
+            return True
+
+        if path == "/api/v4/file" and self.command == "DELETE":
+            body = self._read_json()
+            missing = 0
+            for uri in body.get("uris", []):
+                local = uri_to_local(uri)
+                if local is None or local == ROOT or not os.path.exists(local):
+                    missing += 1
+                    continue
+                fid = file_id(local)
+                source = rel_event_path(local)
+                target = os.path.join(TRASH, "%s-%s" % (next_id("t"), os.path.basename(local)))
+                drop_etag(local)
+                os.rename(local, target)
+                emit_event("delete", fid, source, origin=client_id)
+            if missing:
+                self._json(code=40081, msg="Path not exist")
+            else:
+                self._json(data=None)
+            return True
+
+        if path == "/api/v4/file/move" and self.command == "POST":
+            body = self._read_json()
+            dst = uri_to_local(body.get("dst", ""))
+            if dst is None or not os.path.isdir(dst):
+                self._json(code=40016, msg="Path not exist")
+                return True
+            for uri in body.get("uris", []):
+                local = uri_to_local(uri)
+                if local is None or local == ROOT or not os.path.exists(local):
+                    self._json(code=40081, msg="Path not exist")
+                    return True
+                target = os.path.join(dst, os.path.basename(local))
+                if os.path.exists(target):
+                    self._json(code=40004, msg="Object existed")
+                    return True
+                fid = file_id(local)
+                source = rel_event_path(local)
+                move_etags(local, target)
+                os.rename(local, target)
+                emit_event("rename", fid, source, rel_event_path(target), origin=client_id)
+            self._json(data=None)
+            return True
+
+        if path == "/api/v4/file/rename" and self.command == "POST":
+            body = self._read_json()
+            local = uri_to_local(body.get("uri", ""))
+            new_name = body.get("new_name", "")
+            if local is None or local == ROOT or not os.path.exists(local):
+                self._json(code=40016, msg="Path not exist")
+                return True
+            if not new_name or "/" in new_name or new_name in (".", ".."):
+                self._json(code=40052, msg="Invalid object name")
+                return True
+            target = os.path.join(os.path.dirname(local), new_name)
+            if os.path.exists(target):
+                self._json(code=40004, msg="Object existed")
+                return True
+            fid = file_id(local)
+            source = rel_event_path(local)
+            move_etags(local, target)
+            os.rename(local, target)
+            emit_event("rename", fid, source, rel_event_path(target), origin=client_id)
+            self._json(data=file_response(target))
+            return True
+
+        if path == "/api/v4/file/url" and self.command == "POST":
+            body = self._read_json()
+            uris = body.get("uris", [])
+            local = uri_to_local(uris[0]) if uris else None
+            if local is None or not os.path.isfile(local):
+                self._json(code=40016, msg="Path not exist")
+                return True
+            token = secrets.token_urlsafe(18)
+            with LOCK:
+                DOWNLOAD_TOKENS[token] = (local, time.time() + 3600)
+            base = "http://%s" % self.headers.get("Host", "localhost")
+            self._json(data={"urls": [{"url": "%s/api/v4/file/content/%s" % (base, token)}], "expires": iso(time.time() + 3600)})
+            return True
+
+        if path == "/api/v4/file/events" and self.command == "GET":
+            return self._events(client_id, (query.get("uri") or [""])[0])
 
         if path == "/api/v4/devices/dav":
             if self.command == "GET":
@@ -365,9 +577,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(code=40001, msg="unknown uri")
             elif os.path.exists(local):
                 self._json(code=40004, msg="Object existed")
+            elif not os.path.isdir(os.path.dirname(local)):
+                self._json(code=40016, msg="Path not exist")
             else:
                 os.makedirs(local, exist_ok=True)
-                self._json(data={"id": next_id("f"), "name": os.path.basename(local), "type": 1})
+                emit_event("create", file_id(local), rel_event_path(local), origin=self.headers.get("X-Cr-Client-Id"))
+                self._json(data=file_response(local))
             return True
 
         if path == "/api/v4/file/upload":
@@ -420,6 +635,78 @@ class Handler(BaseHTTPRequestHandler):
 
         self._read_body()
         self._json(code=404, msg="Unknown API route %s" % path, status=404)
+        return True
+
+    def _signed_content(self, token):
+        with LOCK:
+            entry = DOWNLOAD_TOKENS.get(token)
+        if entry is None or entry[1] < time.time() or not os.path.isfile(entry[0]):
+            self._send(404, b"Not Found")
+            return True
+        st = os.stat(entry[0])
+        self.send_response(200)
+        self.send_header("Content-Length", str(st.st_size))
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+        if self.command != "HEAD":
+            with open(entry[0], "rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+        return True
+
+    def _events(self, client_id, uri):
+        """Server-Sent Events wie `GET /api/v4/file/events` (subscribed/resumed/event/keep-alive)."""
+        local = uri_to_local(uri)
+        if local is None or not os.path.isdir(local):
+            self._json(code=40001, msg="Requested uri not available")
+            return True
+        try:
+            from uuid import UUID
+            UUID(client_id or "")
+        except ValueError:
+            self._json(code=40001, msg="Client ID is required")
+            return True
+        with LOCK:
+            sub = SUBSCRIBERS.get(client_id)
+            resumed = sub is not None
+            if sub is None:
+                sub = {"queue": queue.Queue(), "online": True, "generation": 0}
+                SUBSCRIBERS[client_id] = sub
+            sub["online"] = True
+            sub["generation"] += 1
+            generation = sub["generation"]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def write(name, data):
+            self.wfile.write(("event:%s\ndata:%s\n\n" % (name, json.dumps(data))).encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            write("resumed" if resumed else "subscribed", None)
+            idle = 0.0
+            while True:
+                with LOCK:
+                    if sub["generation"] != generation:
+                        break
+                try:
+                    event = sub["queue"].get(timeout=0.1)
+                    write("event", event)
+                    idle = 0.0
+                except queue.Empty:
+                    idle += 0.1
+                    if idle >= KEEPALIVE["seconds"]:
+                        write("keep-alive", None)
+                        idle = 0.0
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with LOCK:
+                if sub["generation"] == generation:
+                    sub["online"] = False
         return True
 
     def _create_upload_session(self):
@@ -504,6 +791,8 @@ class Handler(BaseHTTPRequestHandler):
                 mtime = int(session["last_modified"]) / 1000.0
                 os.utime(session["local"], (mtime, mtime))
             bump_etag(session["local"])
+            emit_event("modify", file_id(session["local"]), rel_event_path(session["local"]),
+                       origin=self.headers.get("X-Cr-Client-Id"))
         with LOCK:
             drop_after_commit = index in DROP_AFTER_COMMIT_CHUNKS
             DROP_AFTER_COMMIT_CHUNKS.discard(index)
@@ -739,9 +1028,11 @@ def main():
     parser.add_argument("--chunk-size", type=int, default=1024 * 1024, help="Chunk-Größe der Upload-Sitzungen (0 = kein Chunking)")
     parser.add_argument("--session-ttl", type=int, default=3600, help="Lebensdauer von Upload-Sitzungen in Sekunden")
     parser.add_argument("--twofa", default=None, help="OTP-Code, der bei der Anmeldung verlangt wird")
+    parser.add_argument("--list-page-size", type=int, default=100, help="Seitengröße von GET /api/v4/file")
+    parser.add_argument("--keepalive", type=float, default=30.0, help="Abstand der keep-alive-Ereignisse im Änderungsstrom")
     parser.add_argument("--dav-root-uri", default="cloudreve://my/", help="Cloudreve-URI, der dem WebDAV-Root entspricht")
     args = parser.parse_args()
-    global CLOUDREVE, CHUNK_SIZE, SESSION_TTL, TWO_FA, DAV_ROOT_URI
+    global CLOUDREVE, CHUNK_SIZE, SESSION_TTL, TWO_FA, DAV_ROOT_URI, LIST_PAGE_SIZE, TRASH
     ROOT = os.path.abspath(args.root)
     PREFIX = args.prefix.rstrip("/")
     USER = args.user
@@ -752,10 +1043,14 @@ def main():
     SESSION_TTL = args.session_ttl
     TWO_FA = args.twofa
     DAV_ROOT_URI = args.dav_root_uri
+    LIST_PAGE_SIZE = max(1, args.list_page_size)
+    KEEPALIVE["seconds"] = max(0.2, args.keepalive)
     if CLOUDREVE:
         DAV_ACCOUNTS.append({"id": "dav0", "created_at": iso(time.time()), "name": "Standardkonto", "uri": DAV_ROOT_URI,
                              "password": PASSWORD, "options": "AA=="})
     os.makedirs(ROOT, exist_ok=True)
+    TRASH = ROOT.rstrip(os.sep) + ".trash"
+    os.makedirs(TRASH, exist_ok=True)
     # Wird der Server aus einem Testprozess gestartet, kann eine blockierte Signalmaske
     # vererbt werden – dann käme SIGTERM nie an. Daher explizit entsperren und behandeln.
     try:

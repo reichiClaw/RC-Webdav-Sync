@@ -633,7 +633,8 @@ public actor SyncEngine {
         }
         let input = PlannerInput(baseline: baseline, local: scanResult.snapshot, remote: remoteSnapshot,
                                  openConflictPaths: Set(openConflicts.map(\.path)),
-                                 caseInsensitiveLocalFileSystem: config.caseInsensitiveLocalFileSystem)
+                                 caseInsensitiveLocalFileSystem: config.caseInsensitiveLocalFileSystem,
+                                 remoteSupportsDirectoryDeletion: capabilities?.allowsVerifiedMutations == true)
         var plan = SyncPlanner.plan(input)
         if let reason = plan.deletionsSuppressedReason {
             logger.warning("engine", reason)
@@ -2006,17 +2007,60 @@ public actor SyncEngine {
             await finishTransfer(record, state: .skipped, note: "Eintrag ist lokal wieder vorhanden – wird neu abgeglichen")
             return .deferred
         }
+        let verifiedMutations = capabilities?.allowsVerifiedMutations == true
         if remote.kind == .directory {
-            await finishTransfer(
-                record,
-                state: .skipped,
-                note: "Rekursive Server-Löschungen besitzen keine atomare Vorbedingung für neue Kinder; der leere Ordner bleibt sicherheitshalber bestehen"
-            )
-            return .blocked
+            guard verifiedMutations else {
+                await finishTransfer(
+                    record,
+                    state: .skipped,
+                    note: "Rekursive Server-Löschungen besitzen keine atomare Vorbedingung für neue Kinder; der leere Ordner bleibt sicherheitshalber bestehen"
+                )
+                return .blocked
+            }
+            // Ordner werden nie rekursiv gelöscht: Die Kinder wurden in diesem Durchgang bereits
+            // einzeln geprüft und entfernt (tiefste zuerst). Liegt jetzt noch etwas darin, ist es
+            // neu oder geändert und bleibt samt Ordner erhalten.
+            guard let current = try await client.stat(remote.rawPath) else {
+                try await store.removeBaselineSubtree(path: path, mappingID: mapping.id)
+                await finishTransfer(record, state: .succeeded, note: "Ordner war auf dem Server bereits entfernt")
+                return .succeeded
+            }
+            guard current.kind == .directory else {
+                await finishTransfer(record, state: .skipped, note: "Auf dem Server liegt an dieser Stelle inzwischen eine Datei – wird neu abgeglichen")
+                return .deferred
+            }
+            // Ausgeschlossene Einträge (z. B. `.DS_Store`) sieht die Planung nie; sie dürfen die
+            // Löschung nicht dauerhaft aufhalten und wandern mit dem Ordner in den Papierkorb.
+            let rules = self.rules
+            let remaining = try await client.list(directory: remote.rawPath).filter { child in
+                guard let normalized = try? RelativePath.normalize(child.path) else { return true }
+                return !rules.isExcluded(relativePath: normalized)
+            }
+            guard remaining.isEmpty else {
+                await finishTransfer(record, state: .skipped, note: "Der Serverordner enthält noch Einträge und bleibt bestehen – wird neu abgeglichen")
+                return .deferred
+            }
+            try await client.delete(remote.rawPath, ifMatch: nil)
+            try await store.removeBaselineSubtree(path: path, mappingID: mapping.id)
+            await finishTransfer(record, state: .succeeded, note: "In den Server-Papierkorb verschoben")
+            return .succeeded
         }
-        guard remote.validatorIsStrong, capabilities?.supportsConditionalWrites == true else {
+        guard remote.validatorIsStrong, capabilities?.supportsConditionalWrites == true || verifiedMutations else {
             await finishTransfer(record, state: .skipped, note: "Der Server kann diese Löschung nicht atomar gegen parallele Änderungen schützen; sie wurde nicht ausgeführt")
             return .blocked
+        }
+        if capabilities?.supportsConditionalWrites != true {
+            // Kein If-Match: Version unmittelbar vorher prüfen. Der Server-Papierkorb fängt
+            // einen im verbleibenden Zeitfenster eingetroffenen Fremdstand auf.
+            guard let current = try await client.stat(remote.rawPath) else {
+                try await store.removeBaselineSubtree(path: path, mappingID: mapping.id)
+                await finishTransfer(record, state: .succeeded, note: "Eintrag war auf dem Server bereits entfernt")
+                return .succeeded
+            }
+            guard Self.sameRemoteVersion(current, remote) else {
+                await finishTransfer(record, state: .skipped, note: "Serverversion hat sich zwischenzeitlich geändert – wird neu abgeglichen")
+                return .deferred
+            }
         }
         let ifMatch = remote.validator
         do {
@@ -2086,9 +2130,17 @@ public actor SyncEngine {
             await finishTransfer(record, state: .skipped, note: "Quelle ist lokal wieder vorhanden – wird neu abgeglichen")
             return .deferred
         }
-        guard remote.validatorIsStrong, capabilities?.supportsConditionalWrites == true else {
+        let verifiedMutations = capabilities?.allowsVerifiedMutations == true
+        guard remote.validatorIsStrong, capabilities?.supportsConditionalWrites == true || verifiedMutations else {
             await finishTransfer(record, state: .skipped, note: "Der Server kann die Umbenennung nicht atomar gegen parallele Änderungen schützen; sie wurde nicht ausgeführt")
             return .blocked
+        }
+        if capabilities?.supportsConditionalWrites != true {
+            let current = try await client.stat(remote.rawPath)
+            guard Self.sameRemoteVersion(current, remote) else {
+                await finishTransfer(record, state: .skipped, note: "Serverquelle hat sich zwischenzeitlich geändert – wird neu abgeglichen")
+                return .deferred
+            }
         }
         let rawDestination = Self.rawRemotePath(for: to, snapshot: snapshot)
         if try await client.stat(rawDestination) != nil {
@@ -2125,7 +2177,21 @@ public actor SyncEngine {
             }
             return deletion
         }
-        guard let verified = try await verifyRemoteContent(rawPath: rawDestination, expectedHash: local.hash, expectedSize: local.size) else {
+        var movedVersion: VerifiedRemoteContent?
+        if verifiedMutations, let sourceValidator = remote.validator,
+           let moved = try await client.stat(rawDestination),
+           moved.kind == .file, moved.validatorIsStrong, moved.validator == sourceValidator, moved.size == remote.size {
+            // Verschieben erhält die Inhaltsversion: Trägt das Ziel dieselbe Versions-ID wie die
+            // geprüfte Quelle, ist der Inhalt bewiesen und muss nicht erneut geladen werden.
+            movedVersion = VerifiedRemoteContent(validator: sourceValidator, strong: true, size: moved.size, modified: moved.modified)
+        }
+        let verifiedDestination: VerifiedRemoteContent?
+        if let movedVersion {
+            verifiedDestination = movedVersion
+        } else {
+            verifiedDestination = try await verifyRemoteContent(rawPath: rawDestination, expectedHash: local.hash, expectedSize: local.size)
+        }
+        guard let verified = verifiedDestination else {
             await finishTransfer(record, state: .skipped, note: "Ziel der Server-Umbenennung konnte nicht eindeutig bestätigt werden – wird neu abgeglichen")
             return .deferred
         }

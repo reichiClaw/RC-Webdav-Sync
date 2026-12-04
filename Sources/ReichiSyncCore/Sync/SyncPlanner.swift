@@ -147,9 +147,13 @@ public struct PlannerInput: Sendable {
     public var openConflictPaths: Set<String>
     /// Lokales Dateisystem unterscheidet keine Groß-/Kleinschreibung (APFS-Standard).
     public var caseInsensitiveLocalFileSystem: Bool
+    /// Der Server kann leere Ordner gefahrlos entfernen (Prüfung unmittelbar vorher, Papierkorb).
+    /// Ohne diese Fähigkeit bleibt ein lokal gelöschter Ordner auf dem Server leer bestehen.
+    public var remoteSupportsDirectoryDeletion: Bool
 
     public init(baseline: [String: BaselineEntry], local: LocalSnapshot, remote: RemoteSnapshot, openConflictPaths: Set<String> = [],
-                caseInsensitiveLocalFileSystem: Bool = true) {
+                caseInsensitiveLocalFileSystem: Bool = true, remoteSupportsDirectoryDeletion: Bool = false) {
+        self.remoteSupportsDirectoryDeletion = remoteSupportsDirectoryDeletion
         self.baseline = baseline
         self.local = local
         self.remote = remote
@@ -379,7 +383,10 @@ public enum SyncPlanner {
                 // geschützte Löschungen im Plan. Ein rekursives WebDAV-DELETE
                 // könnte sonst ein erst nach der Auflistung angelegtes Kind
                 // ohne eigene Vorbedingung mitlöschen.
-                if survivors.isEmpty {
+                if survivors.isEmpty, input.remoteSupportsDirectoryDeletion {
+                    // Die Ordnerlöschung bleibt im Plan. Die Engine führt sie nach den
+                    // Kindern aus und nur, wenn der Ordner dann nachweislich leer ist.
+                } else if survivors.isEmpty {
                     // Den leeren Serverordner bewusst als Tombstone in der
                     // Baseline behalten. So wird er weder unsicher gelöscht
                     // noch bei jedem Lauf lokal neu angelegt. Sobald darin ein

@@ -109,10 +109,17 @@ public struct WebDAVCapabilities: Sendable, Hashable, Codable {
     public var honorsIfMatch: Bool
     /// Serverversion, falls bekannt (z. B. Cloudreve-Ping).
     public var serverVersion: String?
+    /// Der Server kennt keine atomaren Schreibvorbedingungen, hält gelöschte Einträge aber in
+    /// einem Papierkorb vor und erhält Dateien beim Verschieben samt Versionen. Löschen und
+    /// Verschieben sind dann nach einer unmittelbar vorangehenden Versionsprüfung zulässig:
+    /// Ein im verbleibenden Zeitfenster eingetroffener Fremdstand geht nicht verloren, sondern
+    /// liegt im Papierkorb beziehungsweise unverändert am neuen Ort.
+    public var allowsVerifiedMutations: Bool
 
     public init(davClasses: Set<String> = [], supportsSyncCollection: Bool = false, providesETags: Bool = false, strongETags: Bool = false,
                 serverSoftware: String? = nil, likelyHasServerTrash: Bool = false, serverKind: ServerKind = .generic, honorsIfMatch: Bool = false,
-                serverVersion: String? = nil) {
+                serverVersion: String? = nil, allowsVerifiedMutations: Bool = false) {
+        self.allowsVerifiedMutations = allowsVerifiedMutations
         self.davClasses = davClasses
         self.supportsSyncCollection = supportsSyncCollection
         self.providesETags = providesETags
@@ -135,6 +142,7 @@ public struct WebDAVCapabilities: Sendable, Hashable, Codable {
         serverKind = try c.decodeIfPresent(ServerKind.self, forKey: .serverKind) ?? .generic
         honorsIfMatch = try c.decodeIfPresent(Bool.self, forKey: .honorsIfMatch) ?? false
         serverVersion = try c.decodeIfPresent(String.self, forKey: .serverVersion)
+        allowsVerifiedMutations = try c.decodeIfPresent(Bool.self, forKey: .allowsVerifiedMutations) ?? false
     }
 
     /// Ob der Server bedingte Schreibzugriffe auswertet. Der konkrete Eintrag

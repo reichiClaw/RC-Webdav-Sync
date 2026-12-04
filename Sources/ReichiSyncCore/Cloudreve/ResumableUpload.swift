@@ -123,6 +123,10 @@ public final class CloudreveUploadTransport: ResumableUploadTransport, @unchecke
     private let logger: SyncLogger
     /// Für Tests: feste Chunk-Größe erzwingen, falls der Server `0` (kein Chunking) meldet.
     public var fallbackChunkSize: Int64 = 0
+    /// Nach dem Upload die neue Version über Größe und Änderungsdatum zuordnen, statt die
+    /// Datei zur Kontrolle erneut vollständig herunterzuladen. Nur sinnvoll, wenn `dav`
+    /// Zeitstempel mit Millisekunden liefert (REST-Zugriff), nicht bei WebDAV-Listings.
+    public var confirmsUploadsByMetadata = false
 
     public init(api: CloudreveAPIClient, dav: WebDAVClientProtocol, store: SyncStore, mappingID: String, rootURI: String, logger: SyncLogger = .shared) {
         self.api = api
@@ -315,9 +319,17 @@ public final class CloudreveUploadTransport: ResumableUploadTransport, @unchecke
             logger.warning("cloudreve", "Größe nach Upload weicht ab (\(stat.size) ≠ \(info.size)) für \(info.path)")
             throw WebDAVError.invalidResponse("Server meldet nach dem Upload eine abweichende Dateigröße")
         }
-        // Der Validator stammt aus einem nachträglichen PROPFIND und ist daher
-        // nicht kausal an die hochgeladenen Bytes gebunden. Die Engine bestätigt
-        // Inhalt und Validator gemeinsam über einen GET.
+        // Die Upload-Sitzung war gegen fremde Schreiber geschützt (`previous` beziehungsweise
+        // Existenzprüfung) und setzt beim Abschluss unser Änderungsdatum. Trägt die Datei jetzt
+        // genau diese Größe und dieses Datum und hat sich ihre Version geändert, stammt sie von
+        // diesem Upload; der Inhalt muss dann nicht noch einmal vollständig heruntergeladen
+        // werden. In jedem anderen Fall bestätigt die Engine Inhalt und Validator per GET.
+        if confirmsUploadsByMetadata,
+           let stat, stat.kind == .file, stat.validatorIsStrong, let validator = stat.validator,
+           validator != info.replacingValidator,
+           let modified = stat.modified, abs(modified - info.modified) < 1.0 {
+            return UploadResult(etag: validator, status: 201)
+        }
         return UploadResult(etag: nil, status: 201)
     }
 }

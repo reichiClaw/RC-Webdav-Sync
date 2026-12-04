@@ -69,6 +69,8 @@ public enum CloudreveError: Error, Sendable, Equatable {
         public static let lockConflict = 40073
         public static let staleVersion = 40076
         public static let entityNotExist = 40077
+        public static let fileDeleted = 40078
+        public static let batchNotFullyCompleted = 40081
         public static let invalidPassword = 40080
         public static let accessTokenExpired = 40080
     }
@@ -197,9 +199,12 @@ public struct CloudreveUploadSession: Sendable, Hashable {
 /// WebDAV-Konten und Chunk-Uploads. Alle übrigen Dateioperationen laufen über WebDAV.
 public final class CloudreveAPIClient: @unchecked Sendable {
     public let siteURL: URL
-    private let session: URLSession
-    private let delegate: TransportDelegate
-    private let logger: SyncLogger
+    let session: URLSession
+    let delegate: TransportDelegate
+    let logger: SyncLogger
+    /// Kennung dieses Geräts für den Cloudreve-Änderungsstrom (`X-Cr-Client-Id`). Der Server
+    /// filtert damit eigene Änderungen aus dem Strom und puffert verpasste Ereignisse.
+    public let clientID: String
     private let lock = NSLock()
     private var tokens: CloudreveTokens?
     private var refreshTask: Task<CloudreveTokens, Error>?
@@ -208,6 +213,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     private let onTokensChanged: (@Sendable (CloudreveTokens?) -> Void)?
 
     public init(siteURL: URL, tokens: CloudreveTokens? = nil, allowInsecureHTTP: Bool = false, logger: SyncLogger = .shared,
+                clientID: String? = nil,
                 sessionConfiguration: URLSessionConfiguration? = nil, onTokensChanged: (@Sendable (CloudreveTokens?) -> Void)? = nil) throws {
         guard let scheme = siteURL.scheme?.lowercased(),
               scheme == "https" || scheme == "http",
@@ -244,7 +250,10 @@ public final class CloudreveAPIClient: @unchecked Sendable {
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.httpAdditionalHeaders = ["User-Agent": "reichi-Sync/1.0 (macOS)", "Accept": "application/json"]
+        let resolvedClientID = clientID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() } ?? UUID().uuidString.lowercased()
+        self.clientID = resolvedClientID
+        config.httpAdditionalHeaders = ["User-Agent": "reichi-Sync/1.0 (macOS)", "Accept": "application/json",
+                                        "X-Cr-Client-Id": resolvedClientID]
         let delegate = TransportDelegate(allowedOrigin: self.siteURL, logger: logger)
         self.delegate = delegate
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -282,7 +291,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     }
 
     @discardableResult
-    private func clearTokens(ifMatching expected: CloudreveTokens) -> Bool {
+    func clearTokens(ifMatching expected: CloudreveTokens) -> Bool {
         lock.lock()
         guard tokens == expected else {
             lock.unlock()
@@ -309,13 +318,13 @@ public final class CloudreveAPIClient: @unchecked Sendable {
         var headers: [String: String]
     }
 
-    private func apiURL(_ path: String, query: [URLQueryItem] = []) -> URL {
+    func apiURL(_ path: String, query: [URLQueryItem] = []) -> URL {
         var components = URLComponents(url: siteURL.appendingPathComponent("api/v4/" + path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         return components.url!
     }
 
-    private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], json: Any? = nil, authorized: Bool) async throws -> URLRequest {
+    func request(_ method: String, _ path: String, query: [URLQueryItem] = [], json: Any? = nil, authorized: Bool) async throws -> URLRequest {
         var request = URLRequest(url: apiURL(path, query: query))
         request.httpMethod = method
         if let json {
@@ -331,7 +340,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
 
     /// Autorisierte Anfrage; antwortet der Server mit 401 (Code 401), wird das Token einmalig
     /// per Refresh-Token erneuert und die Anfrage wiederholt.
-    private func sendAuthorized(_ method: String, _ path: String, query: [URLQueryItem] = [], json: Any? = nil,
+    func sendAuthorized(_ method: String, _ path: String, query: [URLQueryItem] = [], json: Any? = nil,
                                 body: Data? = nil, progress: TransferProgress? = nil) async throws -> APIResponse {
         var request = try await self.request(method, path, query: query, json: json, authorized: true)
         if body != nil {
@@ -368,7 +377,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     }
 
     /// Führt eine Anfrage aus und interpretiert die JSON-Hülle `{code, msg, data}`.
-    private func send(_ request: URLRequest, body: Data? = nil, progress: TransferProgress? = nil) async throws -> APIResponse {
+    func send(_ request: URLRequest, body: Data? = nil, progress: TransferProgress? = nil) async throws -> APIResponse {
         let path = request.url?.path ?? "?"
         logger.debug("cloudreve", "\(request.httpMethod ?? "?") \(path)")
         let session = self.session
@@ -475,7 +484,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     }
 
     /// Wirft bei einem HTTP-Fehler oder `code != 0` den passenden Fehler.
-    private func check(_ response: APIResponse, context: String) throws {
+    func check(_ response: APIResponse, context: String) throws {
         guard (200..<300).contains(response.status) else {
             let effectiveCode = response.code == CloudreveError.Code.success ? response.status : response.code
             throw Self.error(code: effectiveCode, message: response.message, status: response.status, context: context)
@@ -560,7 +569,15 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     }
 
     static func parseDate(_ value: Any?) -> Date? {
-        if let s = value as? String {
+        if var s = value as? String {
+            // Go liefert bis zu neun Nachkommastellen; ISO8601DateFormatter erwartet Millisekunden.
+            if let dot = s.firstIndex(of: ".") {
+                let fractionStart = s.index(after: dot)
+                let fractionEnd = s[fractionStart...].firstIndex(where: { !$0.isNumber }) ?? s.endIndex
+                let digits = String(s[fractionStart..<fractionEnd].prefix(3))
+                let padded = digits + String(repeating: "0", count: 3 - digits.count)
+                s = String(s[..<fractionStart]) + padded + String(s[fractionEnd...])
+            }
             let f = ISO8601DateFormatter()
             f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             if let d = f.date(from: s) { return d }
@@ -573,7 +590,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     }
 
     /// Liefert ein gültiges Access-Token, erneuert es bei Bedarf (einmalig, auch bei parallelen Aufrufen).
-    private func validAccessToken() async throws -> String {
+    func validAccessToken() async throws -> String {
         let (current, _) = snapshotTokenState()
         guard let current else { throw CloudreveError.authenticationRequired("Nicht angemeldet") }
         if !current.accessTokenNeedsRefresh { return current.accessToken }
@@ -584,7 +601,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
         return try await refreshAccessToken()
     }
 
-    private func snapshotTokenState() -> (CloudreveTokens?, Task<CloudreveTokens, Error>?) {
+    func snapshotTokenState() -> (CloudreveTokens?, Task<CloudreveTokens, Error>?) {
         lock.lock(); defer { lock.unlock() }
         return (tokens, refreshTask)
     }
@@ -592,7 +609,7 @@ public final class CloudreveAPIClient: @unchecked Sendable {
     /// Teilt genau einen Refresh zwischen proaktiver Erneuerung und parallelen
     /// 401-Antworten. Hat eine andere Anfrage das abgelehnte Access-Token bereits
     /// ersetzt, wird dessen Ergebnis direkt verwendet.
-    private func refreshAccessToken(rejectedAccessToken: String? = nil) async throws -> String {
+    func refreshAccessToken(rejectedAccessToken: String? = nil) async throws -> String {
         let decision = prepareRefresh(rejectedAccessToken: rejectedAccessToken)
         switch decision {
         case .useAccessToken(let access):

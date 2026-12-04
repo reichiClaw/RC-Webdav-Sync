@@ -244,6 +244,7 @@ final class DevServerLauncher {
         process = nil
         #endif
         try? FileManager.default.removeItem(at: serverRoot)
+        try? FileManager.default.removeItem(atPath: serverRoot.path + ".trash")
     }
 
     // MARK: - Test-Hooks der Cloudreve-Emulation
