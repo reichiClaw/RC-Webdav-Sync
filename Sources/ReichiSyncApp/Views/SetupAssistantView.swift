@@ -22,6 +22,7 @@ struct SetupAssistantView: View {
     @State private var folder: URL?
     @State private var folderEntryCount = 0
     @State private var choosingFolder = false
+    @State private var dropTargeted = false
 
     // reichi.cloud / Cloudreve
     @State private var showServerField = false
@@ -259,7 +260,15 @@ struct SetupAssistantView: View {
                     .buttonStyle(BrandButtonStyle(kind: .secondary, compact: true))
                     .disabled(choosingFolder || working)
             }
-            .card(padding: 10)
+            .card(padding: 10, accent: dropTargeted ? Theme.accent : nil)
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first, isDirectory(url) else { return false }
+                useFolder(url)
+                return true
+            } isTargeted: { dropTargeted = $0 }
+            Text("Du kannst den Ordner auch aus dem Finder hierher ziehen.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.inkTertiary)
             if let note = folderNote {
                 Text(note)
                     .font(.system(size: 11.5))
@@ -295,10 +304,23 @@ struct SetupAssistantView: View {
         Task { @MainActor in
             defer { choosingFolder = false }
             guard let url = await model.chooseFolder(prompt: "Diesen Ordner verwenden") else { return }
-            folder = url
-            folderEntryCount = 0
-            folderEntryCount = await model.visibleEntryCount(in: url)
+            useFolder(url)
         }
+    }
+
+    private func useFolder(_ url: URL) {
+        folder = url
+        folderEntryCount = 0
+        errorText = nil
+        Task { @MainActor in
+            let count = await model.visibleEntryCount(in: url)
+            if folder == url { folderEntryCount = count }
+        }
+    }
+
+    private func isDirectory(_ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
 
     // MARK: Bausteine
