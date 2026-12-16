@@ -308,7 +308,9 @@ struct SetupAssistantView: View {
         }
     }
 
-    private func useFolder(_ url: URL) {
+    private func useFolder(_ picked: URL) {
+        // Immer den echten Ort verwenden, nicht einen Verweis darauf.
+        let url = picked.resolvingSymlinksInPath().standardizedFileURL
         folder = url
         folderEntryCount = 0
         errorText = nil

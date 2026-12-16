@@ -141,11 +141,18 @@ struct SettingsView: View {
                     Button("Im Finder zeigen") { model.openLocalFolder() }
                     Button("Ändern …") {
                         Task { @MainActor in
-                            if let url = await model.chooseFolder() { folderURL = url }
+                            if let url = await model.chooseFolder() { folderURL = url.resolvingSymlinksInPath().standardizedFileURL }
                         }
                     }
                 }
-                Text("Wenn du den Ordner änderst, beginnt der Abgleich dort neu. Dabei wird nichts gelöscht.")
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard let url = urls.first else { return false }
+                    var isDirectory: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else { return false }
+                    folderURL = url.resolvingSymlinksInPath().standardizedFileURL
+                    return true
+                }
+                Text("Wenn du den Ordner änderst, beginnt der Abgleich dort neu. Dabei wird nichts gelöscht. Du kannst einen Ordner auch aus dem Finder auf diese Zeile ziehen.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

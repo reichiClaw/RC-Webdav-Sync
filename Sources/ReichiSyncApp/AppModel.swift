@@ -78,6 +78,8 @@ final class AppModel: ObservableObject {
     private var eventStream: CloudreveEventStream?
     private var remoteChangeTask: Task<Void, Never>?
     private var eventStreamConnectedOnce = false
+    /// Konten, deren Ordnerkennung in diesem Lauf bereits einmal neu gebunden wurde.
+    private var allowIdentityRebind: Set<String> = []
     private var accessedRoot: URL?
     let keychain = KeychainStore()
     let bookmarks = BookmarkStore()
@@ -249,8 +251,26 @@ final class AppModel: ObservableObject {
                 root.stopAccessingSecurityScopedResource()
                 throw BookmarkStore.BookmarkError.cannotAccess
             }
-            guard account.matchesLocalRootIdentity(atPath: root.path) else {
+            if !account.matchesLocalRootIdentity(atPath: root.path) {
+                var rebound = account
+                rebound.setLocalRootPath(root.path)
+                SyncLogger.shared.warning("app", "Ordnerkennung weicht ab: gespeichert \(account.localRootIdentity ?? "keine"), "
+                    + "gefunden \(rebound.localRootIdentity ?? "keine") für \(root.path)")
                 root.stopAccessingSecurityScopedResource()
+                // Solange noch nie abgeglichen wurde, gibt es keinen gemeinsamen Stand, den ein
+                // ausgetauschter Ordner gefährden könnte: Die Kennung wird dann neu gebunden.
+                // Das betrifft vor allem Ordner, deren Kennung bei der Einrichtung nicht oder
+                // über einen Verweis gelesen wurde.
+                if mapping.lastSuccessfulSync == nil, !allowIdentityRebind.contains(account.id),
+                   rebound.localRootIdentity != nil, rebound.matchesLocalRootIdentity(atPath: root.path) {
+                    allowIdentityRebind.insert(account.id)
+                    try await store.saveAccount(rebound)
+                    guard lifecycleGeneration == generation else { return }
+                    self.account = rebound
+                    SyncLogger.shared.notice("app", "Ordnerkennung neu gebunden; Abgleich startet")
+                    await startEngine(for: rebound)
+                    return
+                }
                 throw LocalFileError.rootMissing
             }
         } catch {
@@ -259,8 +279,10 @@ final class AppModel: ObservableObject {
             s.isPaused = true
             s.pauseReason = .localRootMissing
             s.lastIssue = SyncIssue(
-                message: (error as? LocalFileError)?.userDescription
-                    ?? "Die Ordnerberechtigung passt nicht zum gespeicherten Synchronisierungsordner. Bitte den Ordner in den Einstellungen erneut auswählen.",
+                message: (error as? LocalFileError) == .rootMissing
+                    ? "Der Ordner auf dem Mac wurde ersetzt oder ist nicht erreichbar. Wähle ihn in den Einstellungen unter „Konto“ neu aus – dabei wird nichts gelöscht."
+                    : (error as? LocalFileError)?.userDescription
+                    ?? "Die Ordnerberechtigung passt nicht zum gespeicherten Ordner. Wähle den Ordner in den Einstellungen unter „Konto“ neu aus.",
                 detail: error.localizedDescription,
                 action: .none
             )
