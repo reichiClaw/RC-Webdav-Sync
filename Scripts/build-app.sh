@@ -99,6 +99,24 @@ ls "$ICON_TMP/check.iconset"
 # Finder liest Symbole aus einem Zwischenspeicher; neues Änderungsdatum erzwingt das Neuladen.
 touch "$APP"
 
+# Unaufgelöste Platzhalter suchen: macOS zeigt sie sonst in Systemdialogen
+# (z. B. „$(PRODUCT_NAME) möchte … im Schlüsselbund verwenden“).
+echo "▶ Platzhalter-Prüfung"
+while IFS= read -r -d '' plist; do
+  if grep -q 'PRODUCT_NAME' "$plist" 2>/dev/null || plutil -p "$plist" 2>/dev/null | grep -q 'PRODUCT_NAME'; then
+    echo "  Platzhalter in: $plist"
+    plutil -p "$plist" | grep 'PRODUCT_NAME' || true
+    plutil -convert xml1 "$plist"
+    sed -i '' -e "s/\$(PRODUCT_NAME)/$APP_NAME/g" -e "s/\${PRODUCT_NAME}/$APP_NAME/g" "$plist"
+  fi
+done < <(find "$APP" -name "*.plist" -print0)
+if otool -l "$APP/Contents/MacOS/$EXECUTABLE" | grep -q "__info_plist"; then
+  echo "  Binary enthält eine eingebettete Info.plist:"
+  otool -s __TEXT __info_plist -V "$APP/Contents/MacOS/$EXECUTABLE" | head -5 || true
+fi
+strings -a "$APP/Contents/MacOS/$EXECUTABLE" | grep -n 'PRODUCT_NAME' | head -5 || true
+grep -rl 'PRODUCT_NAME' "$APP" || echo "  keine Platzhalter mehr im Bundle"
+
 # Ad-hoc-Signatur mit Entitlements (Sandbox + Netzwerk + Benutzer-Dateien)
 echo "▶ codesign (${CODESIGN_IDENTITY:-ad hoc})"
 codesign --force --deep --options runtime \
