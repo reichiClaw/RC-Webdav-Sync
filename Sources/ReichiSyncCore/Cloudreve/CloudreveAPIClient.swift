@@ -537,10 +537,26 @@ public final class CloudreveAPIClient: @unchecked Sendable {
         if response.code == CloudreveError.Code.notFullySuccess, let sessionID = response.data as? String {
             return .twoFactorRequired(sessionID: sessionID)
         }
+        // Eine abgelehnte Anmeldung ist keine „abgelaufene Sitzung“: den Grund des Servers nennen.
+        if (200..<300).contains(response.status) || response.code != CloudreveError.Code.success,
+           response.code != CloudreveError.Code.success {
+            logger.notice("cloudreve", "Anmeldung abgelehnt: Code \(response.code), HTTP \(response.status), „\(response.message)“")
+            throw CloudreveError.api(code: response.code, message: Self.loginFailureText(code: response.code, message: response.message))
+        }
         try check(response, context: "Anmeldung")
         let tokens = try Self.parseTokens(from: response.data, nested: true)
         setTokens(tokens)
         return .signedIn(tokens)
+    }
+
+    static func loginFailureText(code: Int, message: String) -> String {
+        switch code {
+        case CloudreveError.Code.invalidPassword, 40069: return "E-Mail oder Passwort stimmt nicht."
+        case 40017: return "Dieses Konto ist gesperrt."
+        case 40018: return "Dieses Konto ist noch nicht aktiviert."
+        case 40026: return "Der Server verlangt ein Captcha für die Anmeldung. Schalte es in den Cloudreve-Einstellungen für die Anmeldung aus oder melde dich erst im Browser an."
+        default: return message.isEmpty ? "Anmeldung abgelehnt." : message
+        }
     }
 
     /// Zweiter Schritt bei 2FA (`POST /api/v4/session/token/2fa`).

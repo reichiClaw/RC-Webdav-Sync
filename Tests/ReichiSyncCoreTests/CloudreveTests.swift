@@ -99,7 +99,9 @@ final class CloudreveTests: XCTestCase {
             _ = try await api.login(email: "anna@example.org", password: "falsch")
             XCTFail("Falsches Passwort muss scheitern")
         } catch let error as CloudreveError {
-            guard case .authenticationRequired = error else { return XCTFail("Unerwarteter Fehler \(error)") }
+            guard case .api(let code, let message) = error else { return XCTFail("Unerwarteter Fehler \(error)") }
+            XCTAssertEqual(code, CloudreveError.Code.invalidPassword)
+            XCTAssertEqual(message, "E-Mail oder Passwort stimmt nicht.")
         }
 
         let result = try await api.login(email: "anna@example.org", password: "dav-geheim")

@@ -380,7 +380,8 @@ struct CloudreveReauthSheet: View {
             } catch CloudreveError.twoFactorRequired {
                 needsOTP = true
             } catch let err as CloudreveError {
-                error = err.userDescription
+                // Bei einer abgelehnten Anmeldung genügt der Grund ohne Fehlernummer.
+                if case .api(_, let message) = err { error = message } else { error = err.userDescription }
             } catch {
                 self.error = error.localizedDescription
             }
