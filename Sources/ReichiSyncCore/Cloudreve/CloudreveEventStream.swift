@@ -257,13 +257,25 @@ public final class CloudreveEventStream: NSObject, URLSessionDataDelegate, @unch
             // Fehlerhülle statt Strom: Route fehlt, Funktion abgeschaltet oder Ordner unbekannt.
             responseOutcome = (http?.statusCode ?? 0) >= 500 ? .failed : .unavailable
         }
-        let reject = responseOutcome != nil
+        let rejected = responseOutcome
         lock.unlock()
-        completionHandler(reject ? .cancel : .allow)
+        if rejected != nil {
+            logger.notice("cloudreve", "Änderungsstrom abgelehnt: HTTP \(http?.statusCode ?? 0), Content-Type „\(contentType)“")
+        }
+        // Bei einer Fehlerhülle den Anfang der Antwort noch lesen, damit der Grund im Protokoll steht.
+        let readBody = rejected == .unavailable && contentType.contains("json")
+        completionHandler(rejected == nil || readBody ? .allow : .cancel)
     }
 
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
+        if responseOutcome != nil {
+            lock.unlock()
+            let text = String(decoding: data.prefix(300), as: UTF8.self)
+            logger.notice("cloudreve", "Antwort des Servers auf den Änderungsstrom: \(text)")
+            dataTask.cancel()
+            return
+        }
         let events = parser.feed(data)
         var signals: [Signal] = []
         for event in events {
