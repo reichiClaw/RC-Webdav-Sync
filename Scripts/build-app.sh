@@ -134,6 +134,14 @@ codesign --force --deep --options runtime \
   --entitlements "Sources/ReichiSyncApp/ReichiSync.entitlements" \
   --sign "${CODESIGN_IDENTITY:--}" "$APP"
 codesign --verify --verbose=2 "$APP"
+# Die Signatur muss die Sandbox-Berechtigungen wirklich enthalten.
+SIGNED_ENTITLEMENTS="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null || true)"
+for key in com.apple.security.app-sandbox com.apple.security.files.user-selected.read-write com.apple.security.network.client; do
+  if [[ "$SIGNED_ENTITLEMENTS" != *"$key"* ]]; then
+    echo "Signatur ohne Berechtigung: $key (Entitlements-Datei überschrieben?)" >&2
+    exit 1
+  fi
+done
 
 echo "✔ Fertig: $APP"
 echo "  Starten mit: open \"$APP\""
