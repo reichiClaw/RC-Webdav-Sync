@@ -209,9 +209,11 @@ struct MenuBarView: View {
 
 /// Zeile einer zuletzt übertragenen Datei.
 private struct RecentRow: View {
+    @ObservedObject private var clock = RelativeClock.shared
     let transfer: TransferRecord
 
     var body: some View {
+        let _ = clock.now
         HStack(spacing: 10) {
             Image(systemName: transfer.direction.symbol)
                 .font(.system(size: 11, weight: .bold))

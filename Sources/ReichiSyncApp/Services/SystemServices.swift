@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import Foundation
 import Network
@@ -127,6 +128,8 @@ enum Formatters {
 
     static func relative(_ date: Date?) -> String {
         guard let date else { return "Noch nie" }
+        // Kurz zurückliegende Zeitpunkte nicht als „in 0 Sekunden“ ausgeben.
+        if (-60...5).contains(date.timeIntervalSinceNow) { return "gerade eben" }
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .full
         return f.localizedString(for: date, relativeTo: Date())
@@ -149,5 +152,23 @@ enum Formatters {
     static func dateTime(_ seconds: Double?) -> String {
         guard let seconds else { return "–" }
         return dateTime(Date(timeIntervalSince1970: seconds))
+    }
+}
+
+/// Zeitangaben wie „vor 3 Min.“ veralten, ohne dass sich Daten ändern.
+/// Ansichten lesen `clock.now` im `body`, damit sie regelmäßig neu rechnen.
+/// Wird nur auf dem Hauptthread gelesen und geschrieben.
+final class RelativeClock: ObservableObject, @unchecked Sendable {
+    static let shared = RelativeClock()
+    @Published private(set) var now = Date()
+    private var timer: Timer?
+
+    private init() {
+        let timer = Timer(timeInterval: 20, repeats: true) { _ in
+            DispatchQueue.main.async { RelativeClock.shared.now = Date() }
+        }
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 }

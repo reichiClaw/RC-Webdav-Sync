@@ -206,9 +206,11 @@ struct Page<Trailing: View, Content: View>: View {
 // MARK: - Status
 
 struct OverviewView: View {
+    @ObservedObject private var clock = RelativeClock.shared
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
+        let _ = clock.now
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 StatusHero(status: model.status, kicker: "Deine Dateien. Mein Server.", size: 34)
@@ -502,11 +504,13 @@ struct ChipButtonStyle: ButtonStyle {
 }
 
 struct TransferRow: View {
+    @ObservedObject private var clock = RelativeClock.shared
     @EnvironmentObject private var model: AppModel
     let transfer: TransferRecord
     var compact = false
 
     var body: some View {
+        let _ = clock.now
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: transfer.direction.symbol)
                 .font(.system(size: 12, weight: .bold))

@@ -65,11 +65,13 @@ extension SyncStatus {
 
 /// Kicker, Überschrift, Erklärung und Fortschritt.
 struct StatusHero: View {
+    @ObservedObject private var clock = RelativeClock.shared
     let status: SyncStatus
     var kicker = "Status"
     var size: CGFloat = 28
 
     var body: some View {
+        let _ = clock.now
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Kicker(kicker)
