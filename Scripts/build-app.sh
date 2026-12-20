@@ -66,13 +66,38 @@ sed -e "s/\$(EXECUTABLE_NAME)/$EXECUTABLE/g" \
 plutil -lint "$APP/Contents/Info.plist"
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
 
-# App-Icon aus dem Asset-Katalog als .icns
+# App-Icon: Asset-Katalog wie Xcode übersetzen (Assets.car + AppIcon.icns).
+# Die Info.plist nennt CFBundleIconName; ohne Assets.car zeigt macOS sonst
+# nur das neutrale Programmsymbol.
 ICON_TMP="$(mktemp -d)"
 trap 'rm -rf "$ICON_TMP"' EXIT
-ICONSET="$ICON_TMP/AppIcon.iconset"
-mkdir -p "$ICONSET"
-cp Sources/ReichiSyncApp/Resources/Assets.xcassets/AppIcon.appiconset/icon_*.png "$ICONSET/"
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+CATALOG="Sources/ReichiSyncApp/Resources/Assets.xcassets"
+if xcrun --find actool >/dev/null 2>&1; then
+  xcrun actool "$CATALOG" --compile "$APP/Contents/Resources" \
+    --app-icon AppIcon --accent-color AccentColor \
+    --platform macosx --target-device mac --minimum-deployment-target 14.0 \
+    --output-partial-info-plist "$ICON_TMP/partial.plist" \
+    --output-format human-readable-text --errors --warnings
+else
+  ICONSET="$ICON_TMP/AppIcon.iconset"
+  mkdir -p "$ICONSET"
+  cp "$CATALOG"/AppIcon.appiconset/icon_*.png "$ICONSET/"
+  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+  # Ohne Assets.car darf die Info.plist nicht auf den Katalog verweisen.
+  plutil -remove CFBundleIconName "$APP/Contents/Info.plist"
+fi
+for required in AppIcon.icns; do
+  if [[ ! -s "$APP/Contents/Resources/$required" ]]; then
+    echo "App-Icon fehlt im Bundle: $required" >&2
+    exit 1
+  fi
+done
+ls -l "$APP/Contents/Resources"
+# Das Symbol muss sich wieder auspacken lassen und alle Größen enthalten.
+iconutil -c iconset "$APP/Contents/Resources/AppIcon.icns" -o "$ICON_TMP/check.iconset"
+ls "$ICON_TMP/check.iconset"
+# Finder liest Symbole aus einem Zwischenspeicher; neues Änderungsdatum erzwingt das Neuladen.
+touch "$APP"
 
 # Ad-hoc-Signatur mit Entitlements (Sandbox + Netzwerk + Benutzer-Dateien)
 echo "▶ codesign (${CODESIGN_IDENTITY:-ad hoc})"
