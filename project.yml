@@ -37,14 +37,16 @@ targets:
     dependencies:
       - package: ReichiSyncCore
         product: ReichiSyncCore
-    info:
-      path: Sources/ReichiSyncApp/Info.plist
     entitlements:
       path: Sources/ReichiSyncApp/ReichiSync.entitlements
     settings:
       base:
         PRODUCT_NAME: reichi Sync
         PRODUCT_BUNDLE_IDENTIFIER: de.reichi.sync
+        # Bewusst kein `info:`-Block: XcodeGen würde die Datei sonst mit
+        # Standardwerten überschreiben (Symbol, Name, LSUIElement gingen verloren).
+        INFOPLIST_FILE: Sources/ReichiSyncApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic

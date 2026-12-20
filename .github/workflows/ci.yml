@@ -44,6 +44,8 @@ jobs:
           ONLY_ACTIVE_ARCH=YES
           CODE_SIGNING_ALLOWED=NO
           build
+      - name: Ensure generated project left the sources untouched
+        run: git diff --exit-code -- Sources
       - name: Build and verify universal app bundle
         run: Scripts/build-app.sh release dist
       - name: Package downloadable app

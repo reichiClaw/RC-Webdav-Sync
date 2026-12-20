@@ -548,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/v4/devices/dav":
             if self.command == "GET":
-                self._json(data={"pagination": {"page": 0, "page_size": 100, "is_cursor": True}, "accounts": list(DAV_ACCOUNTS)})
+                self._json(data={"pagination": {"page": 0, "page_size": 100, "is_cursor": True}, "accounts": list(DAV_ACCOUNTS) or None})
                 return True
             if self.command == "PUT":
                 body = self._read_json()
@@ -626,7 +626,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(data=url + ("/" + password if password else ""))
                 return True
             if self.command == "GET":
-                self._json(data={"pagination": {"page": 0, "page_size": 100, "is_cursor": True}, "shares": list(SHARES.values())})
+                self._json(data={"pagination": {"page": 0, "page_size": 100, "is_cursor": True}, "shares": list(SHARES.values()) or None})
                 return True
         m = re.match(r"^/api/v4/share/([^/]+)$", path)
         if m and self.command == "DELETE":

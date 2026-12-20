@@ -745,12 +745,21 @@ public final class CloudreveAPIClient: @unchecked Sendable {
             if let nextToken { query.append(URLQueryItem(name: "next_page_token", value: nextToken)) }
             let response = try await sendAuthorized("GET", "devices/dav", query: query)
             try check(response, context: "WebDAV-Konten")
-            guard let data = response.data as? [String: Any],
-                  let rawAccounts = data["accounts"] as? [[String: Any]],
-                  let pagination = data["pagination"] as? [String: Any],
-                  let isCursor = pagination["is_cursor"] as? Bool else {
+            guard let data = response.data as? [String: Any] else {
                 throw CloudreveError.invalidResponse("WebDAV-Konten: Seite unvollständig")
             }
+            // Cloudreve liefert bei einer leeren Liste `null` und lässt
+            // `is_cursor: false` sowie eine leere Seitenangabe weg.
+            let rawAccounts: [[String: Any]]
+            if let list = data["accounts"] as? [[String: Any]] {
+                rawAccounts = list
+            } else if data["accounts"] == nil || data["accounts"] is NSNull {
+                rawAccounts = []
+            } else {
+                throw CloudreveError.invalidResponse("WebDAV-Konten: Seite unvollständig")
+            }
+            let pagination = data["pagination"] as? [String: Any] ?? [:]
+            let isCursor = pagination["is_cursor"] as? Bool ?? false
             let token: String
             if let rawToken = pagination["next_token"] {
                 guard let value = rawToken as? String else {
@@ -865,12 +874,21 @@ public final class CloudreveAPIClient: @unchecked Sendable {
             if let nextToken { query.append(URLQueryItem(name: "next_page_token", value: nextToken)) }
             let response = try await sendAuthorized("GET", "share", query: query)
             try check(response, context: "Freigaben")
-            guard let data = response.data as? [String: Any],
-                  let rawShares = data["shares"] as? [[String: Any]],
-                  let pagination = data["pagination"] as? [String: Any],
-                  let isCursor = pagination["is_cursor"] as? Bool else {
+            guard let data = response.data as? [String: Any] else {
                 throw CloudreveError.invalidResponse("Freigaben: Seite unvollständig")
             }
+            // Cloudreve liefert bei einer leeren Liste `null` und lässt
+            // `is_cursor: false` sowie eine leere Seitenangabe weg.
+            let rawShares: [[String: Any]]
+            if let list = data["shares"] as? [[String: Any]] {
+                rawShares = list
+            } else if data["shares"] == nil || data["shares"] is NSNull {
+                rawShares = []
+            } else {
+                throw CloudreveError.invalidResponse("Freigaben: Seite unvollständig")
+            }
+            let pagination = data["pagination"] as? [String: Any] ?? [:]
+            let isCursor = pagination["is_cursor"] as? Bool ?? false
             let token: String
             if let rawToken = pagination["next_token"] {
                 guard let value = rawToken as? String else {

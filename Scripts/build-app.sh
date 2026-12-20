@@ -64,6 +64,17 @@ sed -e "s/\$(EXECUTABLE_NAME)/$EXECUTABLE/g" \
     -e "s/\$(CURRENT_PROJECT_VERSION)/$CURRENT_PROJECT_VERSION/g" \
     "Sources/ReichiSyncApp/Info.plist" > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
+# Schutz gegen eine überschriebene Vorlage: diese Einträge müssen vorhanden sein.
+for key in CFBundleIconFile CFBundleDisplayName LSUIElement NSPrincipalClass; do
+  if ! plutil -extract "$key" raw "$APP/Contents/Info.plist" >/dev/null 2>&1; then
+    echo "Info.plist unvollständig: $key fehlt (Vorlage überschrieben?)" >&2
+    exit 1
+  fi
+done
+if [[ "$(plutil -extract CFBundleName raw "$APP/Contents/Info.plist")" != "$APP_NAME" ]]; then
+  echo "Info.plist: CFBundleName ist nicht „$APP_NAME“." >&2
+  exit 1
+fi
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
 
 # App-Icon: Asset-Katalog wie Xcode übersetzen (Assets.car + AppIcon.icns).
